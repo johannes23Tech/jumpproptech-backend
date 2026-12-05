@@ -400,6 +400,92 @@ if ($method === 'POST') {
     }
 
     // -------------------------------------------------------------------
+    // Record a physical card terminal (Ozow / card machine) payment.
+    // No online gateway flow: the landlord takes the card in person and
+    // records the result here. Issues a sequential receipt.
+    // -------------------------------------------------------------------
+    if ($action === 'record_card_machine') {
+        permission_require($actor, 'payments.record_cash');
+
+        $methodRaw = isset($data->method) && is_string($data->method)
+            ? strtolower(trim($data->method))
+            : '';
+        if (!in_array($methodRaw, ['card_machine', 'ozow'], true)) {
+            security_json_response(400, ['message' => 'Method must be "card_machine" or "ozow".']);
+        }
+
+        $amount = filter_var($data->amount ?? null, FILTER_VALIDATE_FLOAT);
+        if ($amount === false || $amount <= 0) {
+            security_json_response(400, ['message' => 'A valid payment amount is required.']);
+        }
+
+        $reference = security_clean_text($data->reference ?? '', 100);
+        $note = security_clean_text($data->note ?? '', 500);
+
+        if ((string) $record['status'] === 'Paid') {
+            security_json_response(409, ['message' => 'This rent record has already been paid.']);
+        }
+
+        try {
+            $conn->beginTransaction();
+
+            $conn->prepare(
+                "INSERT INTO rent_payments
+                    (rent_record_id, tenant_id, method, amount, status,
+                     proof_url, reference, submitted_by, verified_by, verified_at)
+                 VALUES
+                    (:rent_record_id, :tenant_id, :method, :amount, 'verified',
+                     NULL, :reference, :actor, :actor, NOW())"
+            )->execute([
+                ':rent_record_id' => (int) $rentId,
+                ':tenant_id' => (int) $record['tenant_id'],
+                ':method' => $methodRaw,
+                ':amount' => $amount,
+                ':reference' => $reference !== '' ? $reference : null,
+                ':actor' => (int) $user->user_id,
+            ]);
+            $paymentId = (int) $conn->lastInsertId();
+
+            $receipt = rent_issue_receipt($conn, $record, $paymentId, $methodRaw, (int) $user->user_id);
+
+            $conn->prepare('UPDATE rent_payments SET receipt_id = :receipt_id WHERE id = :id')
+                ->execute([':receipt_id' => $receipt['id'], ':id' => $paymentId]);
+
+            $conn->prepare("UPDATE rent_records SET status = 'Paid' WHERE id = :id")
+                ->execute([':id' => (int) $rentId]);
+
+            $conn->commit();
+        } catch (Throwable $e) {
+            if ($conn->inTransaction()) {
+                $conn->rollBack();
+            }
+            error_log('Card machine payment recording failed: ' . $e->getMessage());
+            security_json_response(500, ['message' => 'The payment could not be recorded.']);
+        }
+
+        audit_log($conn, (int) $user->user_id, 'rent.card_machine_payment', [
+            'entity_type' => 'rent_record',
+            'entity_id' => (int) $rentId,
+            'meta' => [
+                'method' => $methodRaw,
+                'payment_id' => $paymentId,
+                'receipt_number' => $receipt['receipt_number'],
+                'amount' => $amount,
+                'reference' => $reference,
+                'note' => $note,
+            ],
+        ]);
+
+        security_json_response(200, [
+            'message' => 'Card machine payment recorded.',
+            'receipt_number' => $receipt['receipt_number'],
+            'receipt_id' => $receipt['id'],
+            'method' => $methodRaw,
+            'amount' => $amount,
+        ]);
+    }
+
+    // -------------------------------------------------------------------
     // Reject an EFT proof with a reason.
     // -------------------------------------------------------------------
     if ($action === 'reject_eft') {
