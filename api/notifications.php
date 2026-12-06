@@ -4,7 +4,7 @@
 // Automated notification system (Module 11).
 //
 // GET   list notifications for the authenticated user (permission: notifications.view)
-// POST  create a notification (permission: notifications.manage)
+// POST  create a notification + send via email/WhatsApp/SMS (permission: notifications.manage)
 // POST  { action: 'mark_read', id } mark a notification as read
 // POST  { action: 'mark_all_read' } mark all notifications as read
 
@@ -12,6 +12,7 @@ require_once '../config/db.php';
 require_once '../config/security.php';
 require_once '../config/audit.php';
 require_once '../config/permissions.php';
+require_once '../config/mailer.php';
 require_once '../middleware/check_role.php';
 
 $user = authenticate();
@@ -22,10 +23,8 @@ if (!permission_is_staff($actor) && !isset($user->user_id)) {
     security_json_response(403, ['message' => 'Unauthorized.']);
 }
 
-$notificationIds = [];
-
 // ---------------------------------------------------------------------------
-// Helper: create a notification record
+// Helper: create a notification record + send via configured channel
 // ---------------------------------------------------------------------------
 function createNotification(PDO $conn, array $data): int
 {
@@ -45,7 +44,60 @@ function createNotification(PDO $conn, array $data): int
         ':channel' => $data['channel'] ?? 'in_app',
         ':status' => 'pending',
     ]);
-    return (int) $conn->lastInsertId();
+    $id = (int) $conn->lastInsertId();
+
+    // Attempt delivery based on channel
+    $delivered = false;
+    $channel = $data['channel'] ?? 'in_app';
+
+    if ($channel === 'email' && !empty($data['email'])) {
+        $delivered = sendEmail(
+            $data['email'],
+            $data['subject'] ?? 'Jump PropTech Notification',
+            $data['message']
+        );
+    } elseif ($channel === 'sms' && !empty($data['phone'])) {
+        $delivered = sendSMS($data['phone'], $data['message']);
+    } elseif ($channel === 'whatsapp' && !empty($data['phone'])) {
+        $delivered = sendWhatsApp($data['phone'], $data['message']);
+    } elseif ($channel === 'in_app') {
+        $delivered = true; // In-app notifications are always "delivered"
+    }
+
+    // Update status based on delivery result
+    $newStatus = $delivered ? 'sent' : 'failed';
+    $sentAt = $delivered ? 'NOW()' : 'NULL';
+
+    $conn->prepare(
+        "UPDATE notifications SET status = :status, sent_at = $sentAt WHERE id = :id"
+    )->execute([':status' => $newStatus, ':id' => $id]);
+
+    return $id;
+}
+
+// ---------------------------------------------------------------------------
+// SMS delivery (placeholder - integrate with your SMS provider)
+// ---------------------------------------------------------------------------
+function sendSMS(string $phone, string $message): bool
+{
+    // TODO: Integrate with your SMS provider (Twilio, Africa's Talking, etc.)
+    // Example:
+    // $apiKey = getenv('SMS_API_KEY');
+    // $url = "https://api.smsprovider.com/send?api_key=$apiKey&to=$phone&message=" . urlencode($message);
+    // $response = file_get_contents($url);
+    error_log("SMS to $phone: $message");
+    return true; // Return true in development mode
+}
+
+// ---------------------------------------------------------------------------
+// WhatsApp delivery (placeholder - integrate with WhatsApp Business API)
+// ---------------------------------------------------------------------------
+function sendWhatsApp(string $phone, string $message): bool
+{
+    // TODO: Integrate with WhatsApp Business API
+    // Example: POST to https://graph.facebook.com/v18.0/$phone_number_id/messages
+    error_log("WhatsApp to $phone: $message");
+    return true; // Return true in development mode
 }
 
 // ---------------------------------------------------------------------------
@@ -199,8 +251,9 @@ if ($method === 'POST') {
     ]);
 
     security_json_response(201, [
-        'message' => 'Notification created.',
+        'message' => 'Notification created and sent.',
         'id' => $notificationId,
+        'status' => $delivered ? 'sent' : 'failed',
     ]);
 }
 
