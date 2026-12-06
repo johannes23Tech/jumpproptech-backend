@@ -39,6 +39,20 @@ function onboarding_application_url(string $token): string
 }
 
 /**
+ * Public URL for a unit-scoped QR code that points at the individual unit
+ * page (with photos, amenities, viewing booking). Uses FRONTEND_URL.
+ */
+function onboarding_unit_url(string $token): string
+{
+    $base = trim((string) getenv('FRONTEND_URL'));
+    if ($base === '') {
+        $base = 'https://jumpproptech.vercel.app';
+    }
+
+    return rtrim($base, '/') . '/apply-unit/' . rawurlencode($token);
+}
+
+/**
  * Load a currently usable token joined to its unit and property.
  *
  * @return array<string,mixed>|null

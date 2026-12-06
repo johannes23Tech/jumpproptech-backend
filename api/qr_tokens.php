@@ -134,6 +134,11 @@ if ($method === 'POST') {
     $rawToken = onboarding_generate_token();
     $expiresAt = (new DateTimeImmutable('now'))->modify('+' . $days . ' days')->format('Y-m-d H:i:s');
 
+    // Determine the URL route: 'apply-unit' for unit-specific QR, 'apply' for general onboarding.
+    $route = isset($data->route) && is_string($data->route) && $data->route === 'apply-unit'
+        ? 'apply-unit'
+        : 'apply';
+
     try {
         $conn->beginTransaction();
 
@@ -167,14 +172,19 @@ if ($method === 'POST') {
     audit_log($conn, (int) $user->user_id, 'qr.token_generated', [
         'entity_type' => 'onboarding_token',
         'entity_id' => $tokenId,
-        'meta' => ['unit_id' => $unitId, 'expires_at' => $expiresAt],
+        'meta' => ['unit_id' => $unitId, 'expires_at' => $expiresAt, 'route' => $route],
     ]);
+
+    $qrUrl = $route === 'apply-unit'
+        ? onboarding_unit_url($rawToken)
+        : onboarding_application_url($rawToken);
 
     security_json_response(201, [
         'message' => 'QR code generated. Copy or download it now; it will not be shown again.',
         'id' => $tokenId,
         'token' => $rawToken,
-        'url' => onboarding_application_url($rawToken),
+        'url' => $qrUrl,
+        'route' => $route,
         'expires_at' => $expiresAt,
         'unit_number' => $unit['unit_number'],
         'property_name' => $unit['property_name'],
