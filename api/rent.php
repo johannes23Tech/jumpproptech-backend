@@ -20,11 +20,48 @@ require_once '../config/permissions.php';
 require_once '../config/rent.php';
 require_once '../config/leases.php';
 require_once '../middleware/check_role.php';
+require_once '../middleware/billing_period_guard.php';
 
 $user = authenticate();
 $actor = (array) $user;
 $method = $_SERVER['REQUEST_METHOD'];
 $isStaff = permission_is_staff($actor);
+
+// Resolve the billing period for period-scoped access. The period key is
+// validated and its access state computed server-side; the client never
+// decides access.
+$billingPeriod = null;
+$billingPeriodState = null;
+if ($method === 'GET') {
+    $rawPeriod = isset($_GET['period']) && is_string($_GET['period'])
+        ? trim((string) $_GET['period'])
+        : (isset($_GET['periodKey']) && is_string($_GET['periodKey'])
+            ? trim((string) $_GET['periodKey'])
+            : null);
+    if ($rawPeriod !== null && $rawPeriod !== '') {
+        $billingPeriod = validate_period_key($rawPeriod);
+        if ($billingPeriod === null) {
+            security_json_response(400, [
+                'error' => 'PERIOD_KEY_INVALID',
+                'message' => 'Period must be in YYYY-MM format (e.g. 2026-07).',
+            ]);
+        }
+        $billingPeriodState = stateFor($billingPeriod, null);
+        if ($billingPeriodState === PERIOD_HIDDEN) {
+            security_json_response(404, [
+                'error' => 'PERIOD_NOT_FOUND',
+                'message' => 'Billing period not found.',
+            ]);
+        }
+        if ($billingPeriodState === PERIOD_LOCKED) {
+            security_json_response(403, [
+                'error' => 'PERIOD_NOT_YET_AVAILABLE',
+                'message' => 'This billing period is not yet available.',
+                'availableOn' => startOfPeriod($billingPeriod)->format('Y-m-d'),
+            ]);
+        }
+    }
+}
 
 /**
  * The tenant id for the signed-in tenant account, or null for staff.
@@ -103,6 +140,54 @@ if ($method === 'GET') {
     if ($view === 'arrears') {
         if (!$isStaff) {
             $summary = rent_arrears_for($conn, (int) $tenantAccountId);
+            // When a period is requested, only return arrears for that period.
+            if ($billingPeriod !== null) {
+                $summary['periodKey'] = $billingPeriod;
+                $summary['periodState'] = $billingPeriodState;
+                // Filter out future periods: arrears only exist for past/current.
+                $periodStart = startOfPeriod($billingPeriod)->format('Y-m-d');
+                $periodEnd = startOfPeriod(addMonths($billingPeriod, 1))->format('Y-m-d');
+                // Recompute aging constrained to the requested period.
+                $stmt = $conn->prepare(
+                    "SELECT amount, due_date, status FROM rent_records
+                     WHERE tenant_id = :tenant_id
+                       AND status IN ('Pending','Overdue','Submitted','PendingVerification','Rejected','Reversed')
+                       AND due_date >= :periodStart AND due_date < :periodEnd"
+                );
+                $stmt->execute([
+                    ':tenant_id' => (int) $tenantAccountId,
+                    ':periodStart' => $periodStart,
+                    ':periodEnd' => $periodEnd,
+                ]);
+                $today = new DateTimeImmutable('today', new DateTimeZone(BILLING_TZ));
+                $buckets = ['current' => 0.0, '1_30' => 0.0, '31_60' => 0.0, '61_90' => 0.0, 'over_90' => 0.0];
+                $total = 0.0;
+                $count = 0;
+                foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                    $due = $row['due_date'] ? new DateTimeImmutable((string) $row['due_date'], new DateTimeZone(BILLING_TZ)) : $today;
+                    if ($due > $today) {
+                        continue;
+                    }
+                    $amount = (float) $row['amount'];
+                    $total += $amount;
+                    $count++;
+                    $days = (int) $due->diff($today)->days;
+                    if ($days === 0) {
+                        $buckets['current'] += $amount;
+                    } elseif ($days <= 30) {
+                        $buckets['1_30'] += $amount;
+                    } elseif ($days <= 60) {
+                        $buckets['31_60'] += $amount;
+                    } elseif ($days <= 90) {
+                        $buckets['61_90'] += $amount;
+                    } else {
+                        $buckets['over_90'] += $amount;
+                    }
+                }
+                $summary['total_due'] = round($total, 2);
+                $summary['invoice_count'] = $count;
+                $summary['buckets'] = array_map(static fn ($value) => round($value, 2), $buckets);
+            }
             echo json_encode($summary);
             exit();
         }
@@ -143,9 +228,23 @@ if ($method === 'GET') {
             JOIN properties p ON u.property_id = p.id";
     $params = [];
 
+    $whereClauses = [];
     if (!$isStaff) {
-        $sql .= ' WHERE r.tenant_id = :tenant_id';
+        $whereClauses[] = 'r.tenant_id = :tenant_id';
         $params[':tenant_id'] = (int) $tenantAccountId;
+    }
+
+    // When a billing period is requested, scope results to that period only.
+    if ($billingPeriod !== null) {
+        $periodStart = startOfPeriod($billingPeriod)->format('Y-m-d');
+        $periodEnd = startOfPeriod(addMonths($billingPeriod, 1))->format('Y-m-d');
+        $whereClauses[] = 'r.month_for >= :periodStart AND r.month_for < :periodEnd';
+        $params[':periodStart'] = $periodStart;
+        $params[':periodEnd'] = $periodEnd;
+    }
+
+    if ($whereClauses !== []) {
+        $sql .= ' WHERE ' . implode(' AND ', $whereClauses);
     }
 
     $sql .= ' ORDER BY r.month_for DESC, r.id DESC LIMIT 500';
@@ -163,12 +262,17 @@ if ($method === 'GET') {
 
     foreach ($records as &$record) {
         $record['effective_status'] = rent_effective_status($record);
+        $record['periodKey'] = date('Y-m', strtotime((string) $record['month_for']));
         $proofStmt->execute([':rent_id' => (int) $record['id']]);
         $record['payments'] = $proofStmt->fetchAll(PDO::FETCH_ASSOC);
     }
     unset($record);
 
-    echo json_encode($records);
+    echo json_encode([
+        'periodKey' => $billingPeriod,
+        'periodState' => $billingPeriodState,
+        'records' => $records,
+    ]);
     exit();
 }
 
@@ -242,6 +346,30 @@ if ($method === 'POST') {
     $record = rent_fetch_record($conn, (int) $rentId);
     if (!$record) {
         security_json_response(404, ['message' => 'Rent record not found.']);
+    }
+
+    // Resolve the period for this rent record and enforce write access.
+    // Past periods are read-only (receipts viewable); current period allows
+    // writes; future periods are already rejected above.
+    $recordPeriodKey = date('Y-m', strtotime((string) $record['month_for']));
+    $recordPeriodState = stateFor($recordPeriodKey, $record);
+
+    if ($recordPeriodState === PERIOD_HIDDEN) {
+        security_json_response(404, ['message' => 'Billing period not found.']);
+    }
+    if ($recordPeriodState === PERIOD_LOCKED) {
+        security_json_response(403, [
+            'error' => 'PERIOD_NOT_YET_AVAILABLE',
+            'message' => 'This billing period is not yet available.',
+            'availableOn' => startOfPeriod($recordPeriodKey)->format('Y-m-d'),
+        ]);
+    }
+    if ($recordPeriodState === PERIOD_PAST_RESTRICTED) {
+        // Past unpaid periods: service actions blocked, receipts still viewable.
+        security_json_response(402, [
+            'error' => 'PAYMENT_REQUIRED',
+            'message' => 'Service actions are blocked for this period. Only receipts remain viewable.',
+        ]);
     }
 
     // -------------------------------------------------------------------
