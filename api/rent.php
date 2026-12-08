@@ -427,62 +427,59 @@ if ($method === 'POST') {
         }
 
         try {
-            $conn->beginTransaction();
+            $rentPaymentsCollection = getCollection('rent_payments');
+            $rentRecordsCollection = getCollection('rent_records');
 
-            $conn->prepare(
-                "INSERT INTO rent_payments
-                    (rent_record_id, tenant_id, method, amount, status,
-                     proof_url, reference, submitted_by, verified_by, verified_at)
-                 VALUES
-                    (:rent_record_id, :tenant_id, :method, :amount, 'verified',
-                     NULL, :reference, :actor, :actor, NOW())"
-            )->execute([
-                ':rent_record_id' => (int) $rentId,
-                ':tenant_id' => (int) $record['tenant_id'],
-                ':method' => $methodRaw,
-                ':amount' => $amount,
-                ':reference' => $reference !== '' ? $reference : null,
-                ':actor' => (int) $user->user_id,
+            $paymentId = $rentPaymentsCollection->insertOne([
+                'rent_record_id' => new \MongoDB\BSON\ObjectId((string) $rentId),
+                'tenant_id' => new \MongoDB\BSON\ObjectId((string) $record['tenant_id']),
+                'method' => $methodRaw,
+                'amount' => $amount,
+                'status' => 'verified',
+                'proof_url' => null,
+                'reference' => $reference !== '' ? $reference : null,
+                'submitted_by' => new \MongoDB\BSON\ObjectId((string) $user->user_id),
+                'verified_by' => new \MongoDB\BSON\ObjectId((string) $user->user_id),
+                'verified_at' => new DateTime()
+            ])->getInsertedId();
+
+            // Issue receipt
+            $receiptNumber = 'RCPT-' . date('Ymd') . '-' . str_pad((string) $paymentId, 6, '0', STR_PAD_LEFT);
+
+            $rentPaymentsCollection->updateOne(
+                ['_id' => $paymentId],
+                ['$set' => ['receipt_id' => $receiptNumber]]
+            );
+
+            $rentRecordsCollection->updateOne(
+                ['_id' => new \MongoDB\BSON\ObjectId((string) $rentId)],
+                ['$set' => ['status' => 'Paid']]
+            );
+
+            audit_log($conn, (int) $user->user_id, 'rent.card_machine_payment', [
+                'entity_type' => 'rent_record',
+                'entity_id' => (string) $rentId,
+                'meta' => [
+                    'method' => $methodRaw,
+                    'payment_id' => (string) $paymentId,
+                    'receipt_number' => $receiptNumber,
+                    'amount' => $amount,
+                    'reference' => $reference,
+                    'note' => $note,
+                ],
             ]);
-            $paymentId = (int) $conn->lastInsertId();
 
-            $receipt = rent_issue_receipt($conn, $record, $paymentId, $methodRaw, (int) $user->user_id);
-
-            $conn->prepare('UPDATE rent_payments SET receipt_id = :receipt_id WHERE id = :id')
-                ->execute([':receipt_id' => $receipt['id'], ':id' => $paymentId]);
-
-            $conn->prepare("UPDATE rent_records SET status = 'Paid' WHERE id = :id")
-                ->execute([':id' => (int) $rentId]);
-
-            $conn->commit();
+            security_json_response(200, [
+                'message' => 'Card machine payment recorded.',
+                'receipt_number' => $receiptNumber,
+                'receipt_id' => (string) $paymentId,
+                'method' => $methodRaw,
+                'amount' => $amount,
+            ]);
         } catch (Throwable $e) {
-            if ($conn->inTransaction()) {
-                $conn->rollBack();
-            }
             error_log('Card machine payment recording failed: ' . $e->getMessage());
             security_json_response(500, ['message' => 'The payment could not be recorded.']);
         }
-
-        audit_log($conn, (int) $user->user_id, 'rent.card_machine_payment', [
-            'entity_type' => 'rent_record',
-            'entity_id' => (int) $rentId,
-            'meta' => [
-                'method' => $methodRaw,
-                'payment_id' => $paymentId,
-                'receipt_number' => $receipt['receipt_number'],
-                'amount' => $amount,
-                'reference' => $reference,
-                'note' => $note,
-            ],
-        ]);
-
-        security_json_response(200, [
-            'message' => 'Card machine payment recorded.',
-            'receipt_number' => $receipt['receipt_number'],
-            'receipt_id' => $receipt['id'],
-            'method' => $methodRaw,
-            'amount' => $amount,
-        ]);
     }
 
     // -------------------------------------------------------------------
