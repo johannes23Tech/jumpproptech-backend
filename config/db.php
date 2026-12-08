@@ -76,12 +76,14 @@ function getDbConnection() {
  * @param string $collectionName
  * @return \MongoDB\Collection|null
  */
-function getCollection(string $collectionName): ?\MongoDB\Collection {
-    global $dbType, $db;
-    if ($dbType === 'mongodb') {
-        return $db->selectCollection($collectionName);
+if (!function_exists('getCollection')) {
+    function getCollection(string $collectionName): ?\MongoDB\Collection {
+        global $dbType, $db;
+        if ($dbType === 'mongodb') {
+            return $db->selectCollection($collectionName);
+        }
+        return null;
     }
-    return null;
 }
 
 /**
@@ -89,11 +91,13 @@ function getCollection(string $collectionName): ?\MongoDB\Collection {
  * @param array $doc
  * @return array
  */
-function docToArray(array $doc): array {
-    if (isset($doc['_id']) && $doc['_id'] instanceof \MongoDB\BSON\ObjectId) {
-        $doc['_id'] = (string) $doc['_id'];
+if (!function_exists('docToArray')) {
+    function docToArray(array $doc): array {
+        if (isset($doc['_id']) && $doc['_id'] instanceof \MongoDB\BSON\ObjectId) {
+            $doc['_id'] = (string) $doc['_id'];
+        }
+        return $doc;
     }
-    return $doc;
 }
 
 /**
@@ -101,8 +105,10 @@ function docToArray(array $doc): array {
  * @param array $docs
  * @return array
  */
-function docsToArray(array $docs): array {
-    return array_map('docToArray', $docs);
+if (!function_exists('docsToArray')) {
+    function docsToArray(array $docs): array {
+        return array_map('docToArray', $docs);
+    }
 }
 
 /**
@@ -110,9 +116,11 @@ function docsToArray(array $docs): array {
  * @param string $id
  * @return \MongoDB\BSON\ObjectId|null
  */
-function strToObjectId(string $id): ?\MongoDB\BSON\ObjectId {
-    if (empty($id) || !\MongoDB\BSON\ObjectId::isValid($id)) {
-        return null;
+if (!function_exists('strToObjectId')) {
+    function strToObjectId(string $id): ?\MongoDB\BSON\ObjectId {
+        if (empty($id) || !\MongoDB\BSON\ObjectId::isValid($id)) {
+            return null;
+        }
+        return new \MongoDB\BSON\ObjectId($id);
     }
-    return new \MongoDB\BSON\ObjectId($id);
 }
