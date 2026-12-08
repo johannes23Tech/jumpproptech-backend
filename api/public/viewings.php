@@ -16,79 +16,65 @@ $ip = security_client_ip();
 
 $method = $_SERVER['REQUEST_METHOD'];
 
-// ---------------------------------------------------------------------------
-// GET: list available viewing slots for a unit
-// ---------------------------------------------------------------------------
 if ($method === 'GET') {
+    // GET: list available viewing slots for a unit
     $retry = security_rate_limit_retry($conn, 'viewing_slots_lookup', $ip);
     if ($retry > 0) {
         security_json_response(429, ['message' => 'Please wait before trying again.'], ['Retry-After' => (string) $retry]);
     }
     security_rate_limit_hit($conn, 'viewing_slots_lookup', $ip, 60, 3600, 900);
 
+    $unitsCollection = getCollection('units');
+    $viewingSlotsCollection = getCollection('viewing_slots');
+
     $unitId = filter_var($_GET['unit_id'] ?? null, FILTER_VALIDATE_INT);
     if ($unitId === false || $unitId < 1) {
         security_json_response(400, ['message' => 'A valid unit id is required.']);
     }
 
-    // Verify the unit exists and is vacant.
-    $unitStmt = $conn->prepare(
-        "SELECT u.id, u.unit_number, u.status
-         FROM units u
-         JOIN properties p ON u.property_id = p.id
-         WHERE u.id = :unit_id
-           AND u.archived_at IS NULL
-           AND p.archived_at IS NULL
-         LIMIT 1"
-    );
-    $unitStmt->execute([':unit_id' => $unitId]);
-    $unit = $unitStmt->fetch(PDO::FETCH_ASSOC);
-
-    if (!$unit) {
+    // Verify the unit exists and is vacant
+    $unitDoc = $unitsCollection->findOne(['_id' => new \MongoDB\BSON\ObjectId((string) $unitId), 'status' => 'Vacant', 'archived_at' => null]);
+    if (!$unitDoc) {
         security_json_response(404, ['message' => 'Unit not found.']);
     }
-    if ((string) $unit['status'] !== 'Vacant') {
-        security_json_response(409, ['message' => 'This unit is not available for viewing.']);
+
+    $slotsCursor = $viewingSlotsCollection->find([
+        'unit_id' => new \MongoDB\BSON\ObjectId((string) $unitId),
+        'slot_date' => ['$gte' => new DateTime('today')],
+        'is_available' => true
+    ], ['sort' => ['slot_date' => 1, 'start_time' => 1]]);
+
+    $slots = [];
+    foreach ($slotsCursor as $slotDoc) {
+        $slots[] = [
+            'id' => (string) $slotDoc['_id'],
+            'date' => $slotDoc['slot_date'],
+            'start_time' => $slotDoc['start_time'],
+            'end_time' => $slotDoc['end_time'],
+            'available' => (int) $slotDoc['is_available'] === 1
+        ];
     }
 
-    $slotsStmt = $conn->prepare(
-        "SELECT id, slot_date, start_time, end_time, is_available
-         FROM viewing_slots
-         WHERE unit_id = :unit_id
-           AND slot_date >= CURDATE()
-         ORDER BY slot_date ASC, start_time ASC"
-    );
-    $slotsStmt->execute([':unit_id' => $unitId]);
-    $slots = $slotsStmt->fetchAll(PDO::FETCH_ASSOC);
-
-    echo json_encode(array_map(function (array $slot) {
-        return [
-            'id' => (int) $slot['id'],
-            'date' => $slot['slot_date'],
-            'start_time' => $slot['start_time'],
-            'end_time' => $slot['end_time'],
-            'available' => (int) $slot['is_available'] === 1,
-        ];
-    }, $slots));
+    echo json_encode($slots);
     exit();
 }
 
-// ---------------------------------------------------------------------------
 // POST: book a viewing
-// ---------------------------------------------------------------------------
 if ($method === 'POST') {
     $retry = security_rate_limit_retry($conn, 'viewing_booking', $ip);
     if ($retry > 0) {
         security_json_response(429, ['message' => 'Too many booking attempts. Please try again later.'], ['Retry-After' => (string) $retry]);
     }
-    if (security_rate_limit_hit($conn, 'viewing_booking', $ip, 10, 3600, 1800) > 0) {
-        security_json_response(429, ['message' => 'Too many booking attempts. Please try again later.']);
-    }
+    security_rate_limit_hit($conn, 'viewing_booking', $ip, 10, 3600, 1800);
 
     $data = json_decode(file_get_contents('php://input'));
     if (!is_object($data)) {
         security_json_response(400, ['message' => 'Invalid request body.']);
     }
+
+    $unitsCollection = getCollection('units');
+    $viewingSlotsCollection = getCollection('viewing_slots');
+    $viewingBookingsCollection = getCollection('viewing_bookings');
 
     $unitId = filter_var($data->unit_id ?? 0, FILTER_VALIDATE_INT);
     $slotId = filter_var($data->slot_id ?? 0, FILTER_VALIDATE_INT);
@@ -107,112 +93,60 @@ if ($method === 'POST') {
     }
 
     try {
-        $conn->beginTransaction();
-
-        // Verify the unit is still vacant.
-        $unitStmt = $conn->prepare(
-            "SELECT u.id, u.unit_number, u.status
-             FROM units u
-             JOIN properties p ON u.property_id = p.id
-             WHERE u.id = :unit_id
-               AND u.archived_at IS NULL
-               AND p.archived_at IS NULL
-             LIMIT 1"
-        );
-        $unitStmt->execute([':unit_id' => $unitId]);
-        $unit = $unitStmt->fetch(PDO::FETCH_ASSOC);
-
-        if (!$unit) {
-            $conn->rollBack();
+        $unitDoc = $unitsCollection->findOne(['_id' => new \MongoDB\BSON\ObjectId((string) $unitId), 'status' => 'Vacant', 'archived_at' => null]);
+        if (!$unitDoc) {
             security_json_response(404, ['message' => 'Unit not found.']);
         }
-        if ((string) $unit['status'] !== 'Vacant') {
-            $conn->rollBack();
-            security_json_response(409, ['message' => 'This unit is no longer available for viewing.']);
-        }
 
-        // Verify the slot exists, is for this unit, in the future, and available.
-        $slotStmt = $conn->prepare(
-            "SELECT id, unit_id, slot_date, start_time, end_time, is_available
-             FROM viewing_slots
-             WHERE id = :slot_id AND unit_id = :unit_id
-             LIMIT 1"
-        );
-        $slotStmt->execute([':slot_id' => $slotId, ':unit_id' => $unitId]);
-        $slot = $slotStmt->fetch(PDO::FETCH_ASSOC);
-
-        if (!$slot) {
-            $conn->rollBack();
+        $slotDoc = $viewingSlotsCollection->findOne(['_id' => new \MongoDB\BSON\ObjectId((string) $slotId), 'unit_id' => new \MongoDB\BSON\ObjectId((string) $unitId), 'is_available' => true]);
+        if (!$slotDoc) {
             security_json_response(404, ['message' => 'Viewing slot not found.']);
         }
-        if ((int) $slot['is_available'] !== 1) {
-            $conn->rollBack();
-            security_json_response(409, ['message' => 'This viewing slot is no longer available.']);
-        }
-        $slotDateTime = strtotime($slot['slot_date'] . ' ' . $slot['start_time']);
+
+        $slotDateTime = strtotime($slotDoc['slot_date'] . ' ' . $slotDoc['start_time']);
         if ($slotDateTime === false || $slotDateTime <= time()) {
-            $conn->rollBack();
             security_json_response(409, ['message' => 'This viewing slot is in the past.']);
         }
 
-        // Check for a conflicting confirmed booking on the same slot.
-        $conflictStmt = $conn->prepare(
-            "SELECT id FROM viewing_bookings
-             WHERE slot_id = :slot_id AND status IN ('pending', 'confirmed')
-             LIMIT 1"
-        );
-        $conflictStmt->execute([':slot_id' => $slotId]);
-        if ($conflictStmt->fetchColumn() !== false) {
-            $conn->rollBack();
+        $conflict = $viewingBookingsCollection->findOne(['slot_id' => new \MongoDB\BSON\ObjectId((string) $slotId), 'status' => ['$in' => ['pending', 'confirmed']]]);
+        if ($conflict) {
             security_json_response(409, ['message' => 'This viewing slot has already been booked.']);
         }
 
-        // Mark the slot as unavailable and create the booking.
-        $conn->prepare(
-            "UPDATE viewing_slots SET is_available = 0 WHERE id = :id"
-        )->execute([':id' => $slotId]);
-
-        $insert = $conn->prepare(
-            "INSERT INTO viewing_bookings
-                (unit_id, slot_id, tenant_name, tenant_email, tenant_phone, status)
-             VALUES
-                (:unit_id, :slot_id, :tenant_name, :tenant_email, :tenant_phone, 'pending')"
-        );
-        $insert->execute([
-            ':unit_id' => $unitId,
-            ':slot_id' => $slotId,
-            ':tenant_name' => $tenantName,
-            ':tenant_email' => $tenantEmail,
-            ':tenant_phone' => $tenantPhone,
+        $result = $viewingBookingsCollection->insertOne([
+            'unit_id' => new \MongoDB\BSON\ObjectId((string) $unitId),
+            'slot_id' => new \MongoDB\BSON\ObjectId((string) $slotId),
+            'tenant_name' => $tenantName,
+            'tenant_email' => $tenantEmail,
+            'tenant_phone' => $tenantPhone,
+            'status' => 'pending',
+            'created_at' => new DateTime(),
+            'updated_at' => new DateTime()
         ]);
-        $bookingId = (int) $conn->lastInsertId();
 
-        $conn->commit();
+        $bookingId = $result->getInsertedId();
+
+        audit_log($conn, null, 'viewing.booked', [
+            'actor_email' => $tenantEmail,
+            'entity_type' => 'viewing_booking',
+            'entity_id' => (string) $bookingId,
+            'meta' => ['unit_id' => (string) $unitId, 'slot_id' => (string) $slotId],
+        ]);
+
+        security_json_response(201, [
+            'message' => 'Viewing booked successfully.',
+            'id' => (string) $bookingId,
+            'unit_id' => (string) $unitId,
+            'unit_number' => $unitDoc['unit_number'],
+            'slot_id' => (string) $slotId,
+            'slot_date' => $slotDoc['slot_date'],
+            'slot_time' => $slotDoc['start_time'] . ' – ' . $slotDoc['end_time'],
+            'status' => 'pending'
+        ]);
     } catch (Throwable $e) {
-        if ($conn->inTransaction()) {
-            $conn->rollBack();
-        }
         error_log('Viewing booking failed: ' . $e->getMessage());
         security_json_response(500, ['message' => 'The viewing could not be booked. Please try again.']);
     }
-
-    audit_log($conn, null, 'viewing.booked', [
-        'actor_email' => $tenantEmail,
-        'entity_type' => 'viewing_booking',
-        'entity_id' => $bookingId,
-        'meta' => ['unit_id' => $unitId, 'slot_id' => $slotId],
-    ]);
-
-    security_json_response(201, [
-        'message' => 'Viewing booked successfully.',
-        'id' => $bookingId,
-        'unit_id' => $unitId,
-        'unit_number' => $unit['unit_number'],
-        'slot_id' => $slotId,
-        'slot_date' => $slot['slot_date'],
-        'slot_time' => $slot['start_time'] . ' – ' . $slot['end_time'],
-        'status' => 'pending',
-    ]);
 }
 
 security_json_response(405, ['message' => 'Method not allowed.']);

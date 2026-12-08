@@ -22,6 +22,8 @@ if (!permission_is_staff($actor)) {
     security_json_response(403, ['message' => 'Unauthorized. Staff access required.']);
 }
 
+$contractDocumentsCollection = getCollection('contract_documents');
+
 // ---------------------------------------------------------------------------
 // GET: list contract documents
 // ---------------------------------------------------------------------------
@@ -29,37 +31,21 @@ if ($method === 'GET') {
     permission_require($actor, 'contracts.view');
 
     $unitId = filter_var($_GET['unit_id'] ?? null, FILTER_VALIDATE_INT);
-    $status = isset($_GET['status']) && is_string($_GET['status']) ? trim($_GET['status']) : '';
 
-    $sql = "SELECT cd.id, cd.application_id, cd.lease_contract_id, cd.unit_id,
-                   cd.tenant_id, cd.title, cd.google_form_url, cd.contract_reference,
-                   cd.status, cd.document_url, cd.signed_by_tenant_at,
-                   cd.signed_by_landlord_at, cd.created_by, cd.created_at, cd.updated_at,
-                   u.unit_number, p.name AS property_name,
-                   t.name AS tenant_name
-            FROM contract_documents cd
-            JOIN units u ON cd.unit_id = u.id
-            JOIN properties p ON u.property_id = p.id
-            LEFT JOIN tenants t ON cd.tenant_id = t.id";
-    $params = [];
-    $conditions = [];
-
+    $filter = [];
     if ($unitId !== false && $unitId > 0) {
-        $conditions[] = 'cd.unit_id = :unit_id';
-        $params[':unit_id'] = $unitId;
+        $filter['unit_id'] = new \MongoDB\BSON\ObjectId((string) $unitId);
     }
-    if ($status !== '') {
-        $conditions[] = 'cd.status = :status';
-        $params[':status'] = $status;
-    }
-    if ($conditions) {
-        $sql .= ' WHERE ' . implode(' AND ', $conditions);
-    }
-    $sql .= ' ORDER BY cd.created_at DESC LIMIT 200';
 
-    $stmt = $conn->prepare($sql);
-    $stmt->execute($params);
-    echo json_encode($stmt->fetchAll(PDO::FETCH_ASSOC));
+    $cursor = $contractDocumentsCollection->find($filter, ['sort' => ['created_at' => -1], 'limit' => 200]);
+
+    $documents = [];
+    foreach ($cursor as $doc) {
+        $doc = docToArray($doc);
+        $documents[] = $doc;
+    }
+
+    echo json_encode($documents);
     exit();
 }
 
@@ -79,26 +65,27 @@ if ($method === 'POST') {
     if ($action === 'update_status') {
         permission_require($actor, 'contracts.manage');
 
-        $docId = filter_var($data->id ?? 0, FILTER_VALIDATE_INT);
+        $docId = strToObjectId($data->id ?? '');
         $newStatus = isset($data->status) && is_string($data->status)
             ? trim($data->status)
             : '';
 
         $allowedStatuses = ['draft', 'generated', 'sent', 'viewed', 'signed', 'active', 'expired', 'terminated'];
-        if ($docId === false || $docId < 1) {
+        if (!$docId) {
             security_json_response(400, ['message' => 'A valid document id is required.']);
         }
         if (!in_array($newStatus, $allowedStatuses, true)) {
             security_json_response(400, ['message' => 'Invalid status.']);
         }
 
-        $conn->prepare(
-            "UPDATE contract_documents SET status = :status WHERE id = :id"
-        )->execute([':status' => $newStatus, ':id' => $docId]);
+        $contractDocumentsCollection->updateOne(
+            ['_id' => $docId],
+            ['$set' => ['status' => $newStatus]]
+        );
 
         audit_log($conn, (int) $user->user_id, 'contract_document.status_changed', [
             'entity_type' => 'contract_document',
-            'entity_id' => $docId,
+            'entity_id' => (string) $docId,
             'meta' => ['new_status' => $newStatus],
         ]);
 
@@ -108,7 +95,7 @@ if ($method === 'POST') {
     if ($action === 'upload_signed') {
         permission_require($actor, 'contracts.manage');
 
-        $docId = filter_var($data->id ?? 0, FILTER_VALIDATE_INT);
+        $docId = strToObjectId($data->id ?? '');
         $signedUrl = isset($data->signed_document_url) && is_string($data->signed_document_url)
             ? trim($data->signed_document_url)
             : '';
@@ -116,32 +103,27 @@ if ($method === 'POST') {
             ? trim($data->signed_by)
             : '';
 
-        if ($docId === false || $docId < 1) {
+        if (!$docId) {
             security_json_response(400, ['message' => 'A valid document id is required.']);
         }
         if ($signedUrl === '' || strpos($signedUrl, 'https://res.cloudinary.com/') !== 0) {
             security_json_response(400, ['message' => 'A valid signed document URL is required.']);
         }
 
-        $updateFields = ['document_url = :document_url'];
-        $params = [':document_url' => $signedUrl, ':id' => $docId];
-
+        $updateFields = ['document_url' => $signedUrl];
         if ($signedBy === 'tenant') {
-            $updateFields[] = 'signed_by_tenant_at = NOW()';
-            $updateFields[] = 'signed_by_tenant_ip = :ip';
-            $params[':ip'] = security_client_ip();
+            $updateFields['signed_by_tenant_at'] = new DateTime();
+            $updateFields['signed_by_tenant_ip'] = security_client_ip();
         } elseif ($signedBy === 'landlord') {
-            $updateFields[] = 'signed_by_landlord_at = NOW()';
-            $updateFields[] = 'signed_by_landlord_ip = :ip';
-            $params[':ip'] = security_client_ip();
+            $updateFields['signed_by_landlord_at'] = new DateTime();
+            $updateFields['signed_by_landlord_ip'] = security_client_ip();
         }
 
-        $sql = "UPDATE contract_documents SET " . implode(', ', $updateFields) . " WHERE id = :id";
-        $conn->prepare($sql)->execute($params);
+        $contractDocumentsCollection->updateOne(['_id' => $docId], ['$set' => $updateFields]);
 
         audit_log($conn, (int) $user->user_id, 'contract_document.signed', [
             'entity_type' => 'contract_document',
-            'entity_id' => $docId,
+            'entity_id' => (string) $docId,
             'meta' => ['signed_by' => $signedBy],
         ]);
 
@@ -154,15 +136,15 @@ if ($method === 'POST') {
 
     permission_require($actor, 'contracts.manage');
 
-    $unitId = filter_var($data->unit_id ?? 0, FILTER_VALIDATE_INT);
+    $unitId = strToObjectId($data->unit_id ?? '');
     $applicationId = isset($data->application_id) && is_numeric($data->application_id)
-        ? (int) $data->application_id
+        ? new \MongoDB\BSON\ObjectId((string) $data->application_id)
         : null;
     $leaseContractId = isset($data->lease_contract_id) && is_numeric($data->lease_contract_id)
-        ? (int) $data->lease_contract_id
+        ? new \MongoDB\BSON\ObjectId((string) $data->lease_contract_id)
         : null;
     $tenantId = isset($data->tenant_id) && is_numeric($data->tenant_id)
-        ? (int) $data->tenant_id
+        ? new \MongoDB\BSON\ObjectId((string) $data->tenant_id)
         : null;
     $title = isset($data->title) && is_string($data->title)
         ? security_clean_text(trim($data->title), 200)
@@ -177,7 +159,7 @@ if ($method === 'POST') {
         ? trim($data->status)
         : 'draft';
 
-    if ($unitId === false || $unitId < 1) {
+    if (!$unitId) {
         security_json_response(400, ['message' => 'A valid unit is required.']);
     }
 
@@ -187,48 +169,36 @@ if ($method === 'POST') {
     }
 
     try {
-        $conn->beginTransaction();
-
-        $insert = $conn->prepare(
-            "INSERT INTO contract_documents
-                (application_id, lease_contract_id, unit_id, tenant_id, title,
-                 google_form_url, contract_reference, status, created_by)
-             VALUES
-                (:application_id, :lease_contract_id, :unit_id, :tenant_id, :title,
-                 :google_form_url, :contract_reference, :status, :created_by)"
-        );
-        $insert->execute([
-            ':application_id' => $applicationId,
-            ':lease_contract_id' => $leaseContractId,
-            ':unit_id' => $unitId,
-            ':tenant_id' => $tenantId,
-            ':title' => $title,
-            ':google_form_url' => $googleFormUrl,
-            ':contract_reference' => $contractReference,
-            ':status' => $status,
-            ':created_by' => (int) $user->user_id,
+        $result = $contractDocumentsCollection->insertOne([
+            'application_id' => $applicationId,
+            'lease_contract_id' => $leaseContractId,
+            'unit_id' => $unitId,
+            'tenant_id' => $tenantId,
+            'title' => $title,
+            'google_form_url' => $googleFormUrl,
+            'contract_reference' => $contractReference,
+            'status' => $status,
+            'created_by' => new \MongoDB\BSON\ObjectId((string) $user->user_id),
+            'created_at' => new DateTime(),
+            'updated_at' => new DateTime()
         ]);
-        $docId = (int) $conn->lastInsertId();
 
-        $conn->commit();
+        $docId = $result->getInsertedId();
+
+        audit_log($conn, (int) $user->user_id, 'contract_document.created', [
+            'entity_type' => 'contract_document',
+            'entity_id' => (string) $docId,
+            'meta' => ['unit_id' => (string) $unitId, 'status' => $status],
+        ]);
+
+        security_json_response(201, [
+            'message' => 'Contract document created.',
+            'id' => (string) $docId
+        ]);
     } catch (Throwable $e) {
-        if ($conn->inTransaction()) {
-            $conn->rollBack();
-        }
         error_log('Contract document creation failed: ' . $e->getMessage());
         security_json_response(500, ['message' => 'The contract document could not be created.']);
     }
-
-    audit_log($conn, (int) $user->user_id, 'contract_document.created', [
-        'entity_type' => 'contract_document',
-        'entity_id' => $docId,
-        'meta' => ['unit_id' => $unitId, 'status' => $status],
-    ]);
-
-    security_json_response(201, [
-        'message' => 'Contract document created.',
-        'id' => $docId,
-    ]);
 }
 
 security_json_response(405, ['message' => 'Method not allowed.']);

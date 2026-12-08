@@ -14,26 +14,60 @@ $method = $_SERVER['REQUEST_METHOD'];
 
 // --- GET: Fetch Units ---
 if ($method === 'GET') {
-    // Single-company portfolio: all authorised staff see the full register.
-    // Archived units are hidden unless explicitly requested.
+    $unitsCollection = getCollection('units');
+    $propertiesCollection = getCollection('properties');
+    $tokensCollection = getCollection('onboarding_tokens');
+
     $includeArchived = isset($_GET['include_archived']) && (string) $_GET['include_archived'] === '1';
 
-    $query = "SELECT units.*, properties.name as property_name,
-                     buildings.name as building_name,
-                     (SELECT COUNT(*) FROM onboarding_tokens ot
-                       WHERE ot.unit_id = units.id
-                         AND ot.revoked_at IS NULL
-                         AND ot.used_at IS NULL
-                         AND ot.expires_at > NOW()) as active_qr_tokens
-              FROM units
-              JOIN properties ON units.property_id = properties.id
-              LEFT JOIN buildings ON units.building_id = buildings.id"
-        . ($includeArchived ? '' : ' WHERE units.archived_at IS NULL')
-        . " ORDER BY units.id DESC";
-    $stmt = $conn->prepare($query);
-    $stmt->execute();
+    $filter = [];
+    if (!$includeArchived) {
+        $filter['archived_at'] = null;
+    }
 
-    $units = $stmt->fetchAll(PDO::FETCH_ASSOC);
+    $unitsCursor = $unitsCollection->find($filter, ['sort' => ['_id' => -1]]);
+
+    $units = [];
+    foreach ($unitsCursor as $unitDoc) {
+        $unit = docToArray($unitDoc);
+
+        // Get property name
+        $propertyName = '';
+        if (isset($unitDoc['property_id']) && $unitDoc['property_id'] instanceof \MongoDB\BSON\ObjectId) {
+            $prop = $propertiesCollection->findOne(['_id' => $unitDoc['property_id']]);
+            if ($prop) {
+                $propertyName = $prop['name'] ?? '';
+            }
+        }
+
+        // Count active QR tokens
+        $activeQrTokens = 0;
+        if (isset($unitDoc['_id'])) {
+            $activeQrTokens = $tokensCollection->countDocuments([
+                'unit_id' => $unitDoc['_id'],
+                'revoked_at' => null,
+                'used_at' => null,
+                'expires_at' => ['$gt' => new DateTime()]
+            ]);
+        }
+
+        $unit['property_name'] = $propertyName;
+        $unit['active_qr_tokens'] = $activeQrTokens;
+
+        // Convert ObjectId fields to strings
+        if (isset($unitDoc['_id'])) {
+            $unit['_id'] = (string) $unitDoc['_id'];
+        }
+        if (isset($unitDoc['property_id']) && $unitDoc['property_id'] instanceof \MongoDB\BSON\ObjectId) {
+            $unit['property_id'] = (string) $unitDoc['property_id'];
+        }
+        if (isset($unitDoc['building_id']) && $unitDoc['building_id'] instanceof \MongoDB\BSON\ObjectId) {
+            $unit['building_id'] = (string) $unitDoc['building_id'];
+        }
+
+        $units[] = $unit;
+    }
+
     echo json_encode($units);
     exit();
 }
@@ -48,8 +82,8 @@ if ($method === 'POST') {
         security_json_response(400, ["message" => "Incomplete data."]);
     }
 
-    $propertyId = filter_var($data->property_id ?? null, FILTER_VALIDATE_INT);
-    $buildingId = filter_var($data->building_id ?? 0, FILTER_VALIDATE_INT);
+    $propertyId = strToObjectId($data->property_id ?? '');
+    $buildingId = strToObjectId($data->building_id ?? '');
     $unitNumber = security_clean_text($data->unit_number ?? '', 50);
     $sizeDimensions = security_clean_text($data->size_dimensions ?? '', 50);
     $includedItems = security_clean_text($data->included_items ?? '', 2000);
@@ -58,60 +92,52 @@ if ($method === 'POST') {
     $status = isset($data->status) && is_string($data->status) ? $data->status : 'Vacant';
     $allowedStatuses = ['Vacant', 'Occupied', 'Maintenance'];
 
-    if ($propertyId === false || $propertyId < 1
-        || $unitNumber === ''
-        || $sizeDimensions === ''
+    if (!$propertyId || $unitNumber === '' || $sizeDimensions === ''
         || $monthlyRent === false || $monthlyRent < 0
         || !in_array($status, $allowedStatuses, true)) {
         security_json_response(400, ["message" => "Incomplete or invalid unit data."]);
     }
 
-    // Authorize: the property must exist in the company register.
-    $check = $conn->prepare("SELECT id FROM properties WHERE id = :pid AND archived_at IS NULL LIMIT 1");
-    $check->execute([':pid' => $propertyId]);
-
-    if (!$check->fetchColumn()) {
+    // Verify property exists
+    $propertiesCollection = getCollection('properties');
+    $property = $propertiesCollection->findOne(['_id' => $propertyId, 'archived_at' => null]);
+    if (!$property) {
         security_json_response(404, ["message" => "Property not found."]);
     }
 
-    // A building must belong to the same property.
-    if ($buildingId !== false && $buildingId !== null && $buildingId > 0) {
-        $buildingCheck = $conn->prepare(
-            'SELECT id FROM buildings WHERE id = :bid AND property_id = :pid LIMIT 1'
-        );
-        $buildingCheck->execute([':bid' => $buildingId, ':pid' => $propertyId]);
-        if ($buildingCheck->fetchColumn() === false) {
+    // Verify building belongs to same property
+    if ($buildingId) {
+        $buildingCheck = $propertiesCollection->findOne(['_id' => $buildingId, 'property_id' => $propertyId]);
+        if (!$buildingCheck) {
             security_json_response(404, ["message" => "Building not found for this property."]);
         }
-    } else {
-        $buildingId = null;
     }
 
-    $query = "INSERT INTO units (property_id, building_id, unit_number, size_dimensions, is_furnished, included_items, prepaid_meter_number, monthly_rent, status) 
-              VALUES (:property_id, :building_id, :unit_number, :size_dimensions, :is_furnished, :included_items, :prepaid_meter, :monthly_rent, :status)";
-
-    $stmt = $conn->prepare($query);
-    $stmt->execute([
-        ':property_id' => $propertyId,
-        ':building_id' => $buildingId,
-        ':unit_number' => $unitNumber,
-        ':size_dimensions' => $sizeDimensions,
-        ':is_furnished' => !empty($data->is_furnished) ? 1 : 0,
-        ':included_items' => $includedItems,
-        ':prepaid_meter' => $prepaidMeter !== '' ? $prepaidMeter : null,
-        ':monthly_rent' => $monthlyRent,
-        ':status' => $status,
+    $unitsCollection = getCollection('units');
+    $result = $unitsCollection->insertOne([
+        'property_id' => $propertyId,
+        'building_id' => $buildingId,
+        'unit_number' => $unitNumber,
+        'size_dimensions' => $sizeDimensions,
+        'is_furnished' => !empty($data->is_furnished),
+        'included_items' => $includedItems,
+        'prepaid_meter_number' => $prepaidMeter !== '' ? $prepaidMeter : null,
+        'monthly_rent' => $monthlyRent,
+        'status' => $status,
+        'archived_at' => null,
+        'created_at' => new DateTime(),
+        'updated_at' => new DateTime()
     ]);
 
-    $unitId = (int) $conn->lastInsertId();
+    $unitId = $result->getInsertedId();
 
     audit_log($conn, (int) $user->user_id, 'unit.created', [
         'entity_type' => 'unit',
-        'entity_id' => $unitId,
-        'meta' => ['property_id' => (int) $propertyId, 'building_id' => $buildingId],
+        'entity_id' => (string) $unitId,
+        'meta' => ['property_id' => (string) $propertyId, 'building_id' => $buildingId ? (string) $buildingId : null],
     ]);
 
-    security_json_response(201, ["message" => "Unit created successfully.", "id" => $unitId]);
+    security_json_response(201, ["message" => "Unit created successfully.", "id" => (string) $unitId]);
 }
 
 // --- PATCH: Update or archive a unit ---
@@ -124,96 +150,85 @@ if ($method === 'PATCH') {
         security_json_response(400, ["message" => "Invalid request body."]);
     }
 
-    $unitId = filter_var($data->id ?? 0, FILTER_VALIDATE_INT);
-    if ($unitId === false || $unitId < 1) {
+    $unitId = strToObjectId($data->id ?? '');
+    if (!$unitId) {
         security_json_response(400, ["message" => "A valid unit id is required."]);
     }
 
-    $unitStmt = $conn->prepare('SELECT id, property_id FROM units WHERE id = :id LIMIT 1');
-    $unitStmt->execute([':id' => $unitId]);
-    $unit = $unitStmt->fetch(PDO::FETCH_ASSOC);
+    $unitsCollection = getCollection('units');
+    $unit = $unitsCollection->findOne(['_id' => $unitId]);
     if (!$unit) {
         security_json_response(404, ["message" => "Unit not found."]);
     }
 
-    $fields = [];
-    $params = [':id' => $unitId];
+    $updateFields = [];
 
     if (isset($data->unit_number)) {
         $unitNumber = security_clean_text($data->unit_number, 50);
         if ($unitNumber === '') {
             security_json_response(400, ["message" => "Unit number cannot be empty."]);
         }
-        $fields[] = 'unit_number = :unit_number';
-        $params[':unit_number'] = $unitNumber;
+        $updateFields['unit_number'] = $unitNumber;
     }
     if (isset($data->size_dimensions)) {
         $size = security_clean_text($data->size_dimensions, 50);
         if ($size === '') {
             security_json_response(400, ["message" => "Size cannot be empty."]);
         }
-        $fields[] = 'size_dimensions = :size_dimensions';
-        $params[':size_dimensions'] = $size;
+        $updateFields['size_dimensions'] = $size;
     }
     if (isset($data->monthly_rent)) {
         $rent = filter_var($data->monthly_rent, FILTER_VALIDATE_FLOAT);
         if ($rent === false || $rent < 0) {
             security_json_response(400, ["message" => "A valid monthly rent is required."]);
         }
-        $fields[] = 'monthly_rent = :monthly_rent';
-        $params[':monthly_rent'] = $rent;
+        $updateFields['monthly_rent'] = $rent;
     }
     if (isset($data->status)) {
         $status = is_string($data->status) ? $data->status : '';
         if (!in_array($status, ['Vacant', 'Occupied', 'Maintenance'], true)) {
             security_json_response(400, ["message" => "Invalid unit status."]);
         }
-        $fields[] = 'status = :status';
-        $params[':status'] = $status;
+        $updateFields['status'] = $status;
     }
     if (isset($data->is_furnished)) {
-        $fields[] = 'is_furnished = :is_furnished';
-        $params[':is_furnished'] = $data->is_furnished ? 1 : 0;
+        $updateFields['is_furnished'] = $data->is_furnished ? true : false;
     }
     if (isset($data->included_items)) {
-        $fields[] = 'included_items = :included_items';
-        $params[':included_items'] = security_clean_text($data->included_items, 2000);
+        $updateFields['included_items'] = security_clean_text($data->included_items, 2000);
     }
     if (isset($data->prepaid_meter_number)) {
         $meter = security_clean_text($data->prepaid_meter_number, 60);
-        $fields[] = 'prepaid_meter_number = :prepaid_meter';
-        $params[':prepaid_meter'] = $meter !== '' ? $meter : null;
+        $updateFields['prepaid_meter_number'] = $meter !== '' ? $meter : null;
     }
     if (isset($data->building_id)) {
-        $buildingId = filter_var($data->building_id, FILTER_VALIDATE_INT);
-        if ($buildingId === false || $buildingId < 1) {
-            $fields[] = 'building_id = NULL';
+        $buildingId = strToObjectId($data->building_id);
+        if (!$buildingId) {
+            $updateFields['building_id'] = null;
         } else {
-            $buildingCheck = $conn->prepare(
-                'SELECT id FROM buildings WHERE id = :bid AND property_id = :pid LIMIT 1'
-            );
-            $buildingCheck->execute([':bid' => $buildingId, ':pid' => $unit['property_id']]);
-            if ($buildingCheck->fetchColumn() === false) {
+            $propertiesCollection = getCollection('properties');
+            $buildingCheck = $propertiesCollection->findOne(['_id' => $buildingId, 'property_id' => $unit['property_id']]);
+            if (!$buildingCheck) {
                 security_json_response(404, ["message" => "Building not found for this property."]);
             }
-            $fields[] = 'building_id = :building_id';
-            $params[':building_id'] = $buildingId;
+            $updateFields['building_id'] = $buildingId;
         }
     }
     if (isset($data->archived)) {
-        $fields[] = $data->archived ? 'archived_at = NOW()' : 'archived_at = NULL';
+        $updateFields['archived_at'] = $data->archived ? new DateTime() : null;
     }
 
-    if ($fields === []) {
+    if (empty($updateFields)) {
         security_json_response(400, ["message" => "Nothing to update."]);
     }
 
-    $stmt = $conn->prepare('UPDATE units SET ' . implode(', ', $fields) . ' WHERE id = :id');
-    $stmt->execute($params);
+    $updateFields['updated_at'] = new DateTime();
+
+    $unitsCollection->updateOne(['_id' => $unitId], ['$set' => $updateFields]);
 
     audit_log($conn, (int) $user->user_id, 'unit.updated', [
         'entity_type' => 'unit',
-        'entity_id' => $unitId,
+        'entity_id' => (string) $unitId,
         'meta' => ['archived' => $data->archived ?? null],
     ]);
 

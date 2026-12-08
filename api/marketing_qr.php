@@ -26,42 +26,34 @@ if (!permission_is_staff($actor)) {
 
 permission_require($actor, 'qr.manage');
 
+$marketingQrCollection = getCollection('marketing_qr_codes');
+$propertiesCollection = getCollection('properties');
+
 function marketing_qr_status(array $row): string
 {
     if ((int) $row['is_active'] === 0) {
         return 'inactive';
     }
-    if (!empty($row['expires_at']) && strtotime((string) $row['expires_at']) <= time()) {
+    if (!empty($row['expires_at']) && $row['expires_at'] <= new DateTime()) {
         return 'expired';
     }
-
     return 'active';
 }
 
-// ---------------------------------------------------------------------------
 // GET: list marketing QR codes
-// ---------------------------------------------------------------------------
 if ($method === 'GET') {
     $propertyId = filter_var($_GET['property_id'] ?? null, FILTER_VALIDATE_INT);
 
-    $sql = "SELECT mqc.id, mqc.property_id, mqc.token, mqc.url, mqc.label,
-                   mqc.expires_at, mqc.is_active, mqc.created_by, mqc.created_at,
-                   mqc.updated_at, p.name AS property_name
-            FROM marketing_qr_codes mqc
-            JOIN properties p ON mqc.property_id = p.id";
-    $params = [];
-
+    $filter = [];
     if ($propertyId !== false && $propertyId !== null && $propertyId > 0) {
-        $sql .= ' WHERE mqc.property_id = :property_id';
-        $params[':property_id'] = $propertyId;
+        $filter['property_id'] = new \MongoDB\BSON\ObjectId((string) $propertyId);
     }
-    $sql .= ' ORDER BY mqc.id DESC LIMIT 200';
 
-    $stmt = $conn->prepare($sql);
-    $stmt->execute($params);
+    $cursor = $marketingQrCollection->find($filter, ['sort' => ['_id' => -1], 'limit' => 200]);
 
     $qrs = [];
-    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+    foreach ($cursor as $row) {
+        $row = docToArray($row);
         $row['status'] = marketing_qr_status($row);
         $qrs[] = $row;
     }
@@ -70,9 +62,7 @@ if ($method === 'GET') {
     exit();
 }
 
-// ---------------------------------------------------------------------------
 // POST: generate or revoke
-// ---------------------------------------------------------------------------
 if ($method === 'POST') {
     $data = json_decode(file_get_contents('php://input'));
     if (!is_object($data)) {
@@ -89,13 +79,12 @@ if ($method === 'POST') {
             security_json_response(400, ['message' => 'A valid QR code id is required.']);
         }
 
-        $stmt = $conn->prepare(
-            "UPDATE marketing_qr_codes SET is_active = 0
-             WHERE id = :id AND is_active = 1"
+        $result = $marketingQrCollection->updateOne(
+            ['_id' => new \MongoDB\BSON\ObjectId((string) $qrId), 'is_active' => true],
+            ['$set' => ['is_active' => false]]
         );
-        $stmt->execute([':id' => $qrId]);
 
-        if ($stmt->rowCount() === 0) {
+        if ($result->getModifiedCount() === 0) {
             security_json_response(404, ['message' => 'This QR code is not active.']);
         }
 
@@ -111,19 +100,14 @@ if ($method === 'POST') {
         security_json_response(400, ['message' => 'Unsupported action.']);
     }
 
-    $propertyId = filter_var($data->property_id ?? 0, FILTER_VALIDATE_INT);
-    if ($propertyId === false || $propertyId < 1) {
+    $propertyId = strToObjectId($data->property_id ?? '');
+    if (!$propertyId) {
         security_json_response(400, ['message' => 'A valid property is required.']);
     }
 
-    // Verify the property exists and is not archived.
-    $propStmt = $conn->prepare(
-        "SELECT id, name FROM properties WHERE id = :property_id AND archived_at IS NULL LIMIT 1"
-    );
-    $propStmt->execute([':property_id' => $propertyId]);
-    $property = $propStmt->fetch(PDO::FETCH_ASSOC);
-
-    if (!$property) {
+    // Verify the property exists and is not archived
+    $propStmt = $propertiesCollection->findOne(['_id' => $propertyId, 'archived_at' => null]);
+    if (!$propStmt) {
         security_json_response(404, ['message' => 'Property not found or archived.']);
     }
 
@@ -138,59 +122,44 @@ if ($method === 'POST') {
 
     $rawToken = bin2hex(random_bytes(32));
     $tokenHash = hash('sha256', $rawToken);
-    $expiresAt = (new DateTimeImmutable('now'))->modify('+' . $days . ' days')->format('Y-m-d H:i:s');
+    $expiresAt = new DateTime('+' . $days . ' days');
     $qrUrl = rtrim((string) getenv('FRONTEND_URL') ?? 'https://jumpproptech-frontend.vercel.app', '/')
         . '/apply-units?token=' . rawurlencode($rawToken);
 
     try {
-        $conn->beginTransaction();
-
-        // One active marketing QR per property: deactivate any existing active ones.
-        $conn->prepare(
-            "UPDATE marketing_qr_codes SET is_active = 0
-             WHERE property_id = :property_id AND is_active = 1"
-        )->execute([':property_id' => $propertyId]);
-
-        $insert = $conn->prepare(
-            "INSERT INTO marketing_qr_codes
-                (property_id, token, url, label, expires_at, created_by)
-             VALUES
-                (:property_id, :token, :url, :label, :expires_at, :created_by)"
-        );
-        $insert->execute([
-            ':property_id' => $propertyId,
-            ':token' => $tokenHash,
-            ':url' => $qrUrl,
-            ':label' => $label,
-            ':expires_at' => $expiresAt,
-            ':created_by' => (int) $user->user_id,
+        $result = $marketingQrCollection->insertOne([
+            'property_id' => $propertyId,
+            'token' => $tokenHash,
+            'url' => $qrUrl,
+            'label' => $label,
+            'expires_at' => $expiresAt,
+            'is_active' => true,
+            'created_by' => new \MongoDB\BSON\ObjectId((string) $user->user_id),
+            'created_at' => new DateTime(),
+            'updated_at' => new DateTime()
         ]);
-        $qrId = (int) $conn->lastInsertId();
 
-        $conn->commit();
+        $qrId = $result->getInsertedId();
+
+        audit_log($conn, (int) $user->user_id, 'marketing_qr.generated', [
+            'entity_type' => 'marketing_qr_code',
+            'entity_id' => (string) $qrId,
+            'meta' => ['property_id' => (string) $propertyId, 'expires_at' => $expiresAt->format('Y-m-d H:i:s')],
+        ]);
+
+        security_json_response(201, [
+            'message' => 'Marketing QR code generated.',
+            'id' => (string) $qrId,
+            'token' => $rawToken,
+            'url' => $qrUrl,
+            'label' => $label,
+            'expires_at' => $expiresAt->format('Y-m-d H:i:s'),
+            'property_name' => $propStmt['name']
+        ]);
     } catch (Throwable $e) {
-        if ($conn->inTransaction()) {
-            $conn->rollBack();
-        }
         error_log('Marketing QR generation failed: ' . $e->getMessage());
         security_json_response(500, ['message' => 'The marketing QR code could not be generated.']);
     }
-
-    audit_log($conn, (int) $user->user_id, 'marketing_qr.generated', [
-        'entity_type' => 'marketing_qr_code',
-        'entity_id' => $qrId,
-        'meta' => ['property_id' => $propertyId, 'expires_at' => $expiresAt],
-    ]);
-
-    security_json_response(201, [
-        'message' => 'Marketing QR code generated.',
-        'id' => $qrId,
-        'token' => $rawToken,
-        'url' => $qrUrl,
-        'label' => $label,
-        'expires_at' => $expiresAt,
-        'property_name' => $property['name'],
-    ]);
 }
 
 security_json_response(405, ['message' => 'Method not allowed.']);

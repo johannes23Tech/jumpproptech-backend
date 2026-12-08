@@ -20,7 +20,10 @@ if ($method !== 'GET') {
     security_json_response(405, ['message' => 'Method not allowed.']);
 }
 
-// Rate limit public lookups.
+$contractFormsCollection = getCollection('contract_forms');
+$unitsCollection = getCollection('units');
+
+// Rate limit public lookups
 $retry = security_rate_limit_retry($conn, 'contract_form_lookup', $ip);
 if ($retry > 0) {
     security_json_response(429, ['message' => 'Please wait before trying again.'], ['Retry-After' => (string) $retry]);
@@ -32,52 +35,32 @@ if ($unitId === false || $unitId < 1) {
     security_json_response(400, ['message' => 'A valid unit id is required.']);
 }
 
-// Verify the unit exists and is vacant.
-$unitStmt = $conn->prepare(
-    "SELECT u.id, u.unit_number, p.name AS property_name, u.status
-     FROM units u
-     JOIN properties p ON u.property_id = p.id
-     WHERE u.id = :unit_id
-       AND u.archived_at IS NULL
-       AND p.archived_at IS NULL
-     LIMIT 1"
-);
-$unitStmt->execute([':unit_id' => $unitId]);
-$unit = $unitStmt->fetch(PDO::FETCH_ASSOC);
-
-if (!$unit) {
+// Verify the unit exists and is vacant
+$unitDoc = $unitsCollection->findOne(['_id' => new \MongoDB\BSON\ObjectId((string) $unitId), 'status' => 'Vacant', 'archived_at' => null]);
+if (!$unitDoc) {
     security_json_response(404, ['message' => 'Unit not found.']);
 }
-if ((string) $unit['status'] !== 'Vacant') {
+
+if ((string) $unitDoc['status'] !== 'Vacant') {
     security_json_response(409, ['message' => 'This unit is not available.']);
 }
 
-// Find the active contract form for this unit.
-$formStmt = $conn->prepare(
-    "SELECT cf.id, cf.unit_id, cf.lease_contract_id, cf.google_form_url,
-            cf.title, cf.description, cf.contract_reference, cf.is_active
-     FROM contract_forms cf
-     WHERE cf.unit_id = :unit_id
-       AND cf.is_active = 1
-     ORDER BY cf.id DESC
-     LIMIT 1"
-);
-$formStmt->execute([':unit_id' => $unitId]);
-$form = $formStmt->fetch(PDO::FETCH_ASSOC);
+// Find the active contract form for this unit
+$formDoc = $contractFormsCollection->findOne(['unit_id' => new \MongoDB\BSON\ObjectId((string) $unitId), 'is_active' => true], ['sort' => ['_id' => -1]]);
 
-if (!$form || empty($form['google_form_url'])) {
+if (!$formDoc || empty($formDoc['google_form_url'])) {
     security_json_response(404, [
         'message' => 'No digital contract form is available for this unit yet.',
     ]);
 }
 
 echo json_encode([
-    'unit_id' => (int) $form['unit_id'],
-    'unit_number' => $unit['unit_number'],
-    'property_name' => $unit['property_name'],
-    'google_form_url' => $form['google_form_url'],
-    'contract_id' => $form['lease_contract_id'] !== null ? (int) $form['lease_contract_id'] : null,
-    'contract_reference' => $form['contract_reference'],
-    'title' => $form['title'],
-    'description' => $form['description'],
+    'unit_id' => (string) $formDoc['unit_id'],
+    'unit_number' => $unitDoc['unit_number'],
+    'property_name' => $propertyName = '',
+    'google_form_url' => $formDoc['google_form_url'],
+    'contract_id' => $formDoc['lease_contract_id'] !== null ? (string) $formDoc['lease_contract_id'] : null,
+    'contract_reference' => $formDoc['contract_reference'],
+    'title' => $formDoc['title'],
+    'description' => $formDoc['description'],
 ]);

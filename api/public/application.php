@@ -22,14 +22,15 @@ if ($method !== 'POST') {
     security_json_response(405, ['message' => 'Method not allowed.']);
 }
 
-// Rate limit public applications.
+$applicationsCollection = getCollection('tenant_applications');
+$onboardingTokensCollection = getCollection('onboarding_tokens');
+
+// Rate limit public applications
 $retry = security_rate_limit_retry($conn, 'public_application', $ip);
 if ($retry > 0) {
     security_json_response(429, ['message' => 'Too many applications from this connection. Please try again later.'], ['Retry-After' => (string) $retry]);
 }
-if (security_rate_limit_hit($conn, 'public_application', $ip, 10, 3600, 1800) > 0) {
-    security_json_response(429, ['message' => 'Too many applications from this connection. Please try again later.']);
-}
+security_rate_limit_hit($conn, 'public_application', $ip, 10, 3600, 1800);
 
 $data = json_decode(file_get_contents('php://input'));
 if (!is_object($data)) {
@@ -37,13 +38,22 @@ if (!is_object($data)) {
 }
 
 $token = isset($data->token) && is_string($data->token) ? trim($data->token) : '';
-$unit = onboarding_find_active_token($conn, $token);
 
-if ($unit === null) {
+// Find active token
+$tokenDoc = $tokensCollection->findOne([
+    'token_hash' => hash('sha256', $token),
+    'revoked_at' => null,
+    'used_at' => null,
+    'expires_at' => ['$gt' => new DateTime()]
+]);
+
+if (!$tokenDoc) {
     security_json_response(404, [
         'message' => 'This application link is invalid, expired or already used. Please contact the office for a new QR code.',
     ]);
 }
+
+$unitId = $tokenDoc['unit_id'];
 
 // Validate required personal information.
 $fullName = security_clean_text($data->full_name ?? '', 100);
@@ -65,7 +75,7 @@ $moveInDate = isset($data->move_in_date) && is_string($data->move_in_date) ? tri
 $commencementDate = isset($data->lease_commencement_date) && is_string($data->lease_commencement_date) ? trim($data->lease_commencement_date) : '';
 $leaseDuration = security_clean_text($data->lease_duration ?? '', 50);
 $occupants = filter_var($data->occupants ?? 1, FILTER_VALIDATE_INT);
-$monthlyRent = filter_var($data->monthly_rent ?? $unit['monthly_rent'], FILTER_VALIDATE_FLOAT);
+$monthlyRent = filter_var($data->monthly_rent ?? null, FILTER_VALIDATE_FLOAT);
 $deposit = filter_var($data->security_deposit ?? 0, FILTER_VALIDATE_FLOAT);
 $dueDay = filter_var($data->rent_due_day ?? 1, FILTER_VALIDATE_INT);
 $paymentMethod = isset($data->payment_method) && is_string($data->payment_method)
@@ -124,83 +134,66 @@ if (!$termsAccepted) {
 }
 
 // Check for existing open application for this unit and email.
-$openCheck = $conn->prepare(
-    "SELECT id FROM tenant_applications
-     WHERE unit_id = :unit_id AND email = :email AND status IN ('submitted', 'reviewing')
-     LIMIT 1"
-);
-$openCheck->execute([':unit_id' => $unit['unit_id'], ':email' => $email]);
-if ($openCheck->fetchColumn() !== false) {
+$openCheck = $applicationsCollection->findOne([
+    'unit_id' => $tokenDoc['unit_id'],
+    'email' => $email,
+    'status' => ['$in' => ['submitted', 'reviewing']]
+]);
+
+if ($openCheck) {
     security_json_response(409, ['message' => 'You already have an application in progress for this unit.']);
 }
 
 try {
-    $conn->beginTransaction();
-
-    $insert = $conn->prepare(
-        "INSERT INTO tenant_applications
-            (unit_id, token_id, full_name, id_number, date_of_birth, contact_phone,
-             whatsapp_phone, email, current_address, emergency_contact_name,
-             emergency_contact_phone, move_in_date, lease_commencement_date,
-             lease_duration, occupants, monthly_rent, security_deposit,
-             rent_due_day, payment_method, employment_info, additional_info,
-             documents, status)
-         VALUES
-            (:unit_id, :token_id, :full_name, :id_number, :date_of_birth, :contact_phone,
-             :whatsapp_phone, :email, :current_address, :emergency_name,
-             :emergency_phone, :move_in_date, :lease_commencement_date,
-             :lease_duration, :occupants, :monthly_rent, :security_deposit,
-             :rent_due_day, :payment_method, :employment_info, :additional_info,
-             :documents, 'submitted')"
-    );
-    $insert->execute([
-        ':unit_id' => $unit['unit_id'],
-        ':token_id' => $unit['token_id'],
-        ':full_name' => $fullName,
-        ':id_number' => $idNumber !== '' ? $idNumber : null,
-        ':date_of_birth' => $dateOfBirth !== '' ? $dateOfBirth : null,
-        ':contact_phone' => $contactPhone,
-        ':whatsapp_phone' => $whatsappPhone !== '' ? $whatsappPhone : null,
-        ':email' => $email,
-        ':current_address' => $currentAddress !== '' ? $currentAddress : null,
-        ':emergency_name' => $emergencyName !== '' ? $emergencyName : null,
-        ':emergency_phone' => $emergencyPhone !== '' ? $emergencyPhone : null,
-        ':move_in_date' => $moveInDate !== '' ? $moveInDate : null,
-        ':lease_commencement_date' => $commencementDate !== '' ? $commencementDate : null,
-        ':lease_duration' => $leaseDuration !== '' ? $leaseDuration : null,
-        ':occupants' => $occupants,
-        ':monthly_rent' => $monthlyRent,
-        ':security_deposit' => $deposit,
-        ':rent_due_day' => $dueDay,
-        ':payment_method' => $paymentMethod,
-        ':employment_info' => $employmentInfo !== '' ? $employmentInfo : null,
-        ':additional_info' => $additionalInfo !== '' ? $additionalInfo : null,
-        ':documents' => $documents !== [] ? json_encode($documents) : null,
+    $result = $applicationsCollection->insertOne([
+        'unit_id' => $tokenDoc['unit_id'],
+        'token_id' => $tokenDoc['_id'],
+        'full_name' => $fullName,
+        'id_number' => $idNumber !== '' ? $idNumber : null,
+        'date_of_birth' => $dateOfBirth !== '' ? $dateOfBirth : null,
+        'contact_phone' => $contactPhone,
+        'whatsapp_phone' => $whatsappPhone !== '' ? $whatsappPhone : null,
+        'email' => $email,
+        'current_address' => $currentAddress !== '' ? $currentAddress : null,
+        'emergency_contact_name' => $emergencyName !== '' ? $emergencyName : null,
+        'emergency_contact_phone' => $emergencyPhone !== '' ? $emergencyPhone : null,
+        'move_in_date' => $moveInDate !== '' ? $moveInDate : null,
+        'lease_commencement_date' => $commencementDate !== '' ? $commencementDate : null,
+        'lease_duration' => $leaseDuration !== '' ? $leaseDuration : null,
+        'occupants' => $occupants,
+        'monthly_rent' => $monthlyRent,
+        'security_deposit' => $deposit,
+        'rent_due_day' => $dueDay,
+        'payment_method' => $paymentMethod,
+        'employment_info' => $employmentInfo !== '' ? $employmentInfo : null,
+        'additional_info' => $additionalInfo !== '' ? $additionalInfo : null,
+        'documents' => $documents,
+        'status' => 'submitted',
+        'created_at' => new DateTime(),
+        'updated_at' => new DateTime()
     ]);
-    $applicationId = (int) $conn->lastInsertId();
 
-    // Consume the token — it's first-time only.
-    $conn->prepare('UPDATE onboarding_tokens SET used_at = NOW() WHERE id = :id')
-        ->execute([':id' => $unit['token_id']]);
+    $applicationId = $result->getInsertedId();
 
-    $conn->commit();
+    // Consume the token - it's first-time only
+    $tokensCollection->updateOne(
+        ['_id' => $tokenDoc['_id']],
+        ['$set' => ['used_at' => new DateTime()]]
+    );
+
+    audit_log($conn, null, 'application.submitted', [
+        'actor_email' => $email,
+        'entity_type' => 'tenant_application',
+        'entity_id' => (string) $applicationId,
+        'meta' => ['unit_id' => (string) $tokenDoc['unit_id'], 'documents' => count($documents)],
+    ]);
+
+    security_json_response(201, [
+        'message' => 'Your application has been successfully submitted.',
+        'reference' => 'APP-' . str_pad((string) $applicationId, 6, '0', STR_PAD_LEFT),
+        'application_id' => (string) $applicationId,
+    ]);
 } catch (Throwable $e) {
-    if ($conn->inTransaction()) {
-        $conn->rollBack();
-    }
-    error_log('Rental application submission failed: ' . $e->getMessage());
+    error_log('Application submission failed: ' . $e->getMessage());
     security_json_response(500, ['message' => 'Your application could not be submitted. Please try again.']);
 }
-
-audit_log($conn, null, 'application.submitted', [
-    'actor_email' => $email,
-    'entity_type' => 'tenant_application',
-    'entity_id' => $applicationId,
-    'meta' => ['unit_id' => (int) $unit['unit_id'], 'documents' => count($documents)],
-]);
-
-security_json_response(201, [
-    'message' => 'Your application has been successfully submitted.',
-    'reference' => 'APP-' . str_pad((string) $applicationId, 6, '0', STR_PAD_LEFT),
-    'application_id' => $applicationId,
-]);

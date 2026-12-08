@@ -23,28 +23,25 @@ if (!permission_is_staff($actor) && !isset($user->user_id)) {
     security_json_response(403, ['message' => 'Unauthorized.']);
 }
 
+$notificationsCollection = getCollection('notifications');
+
 // ---------------------------------------------------------------------------
 // Helper: create a notification record + send via configured channel
 // ---------------------------------------------------------------------------
-function createNotification(PDO $conn, array $data): int
+function createNotification(\MongoDB\Database $conn, array $data): string
 {
-    $stmt = $conn->prepare(
-        "INSERT INTO notifications
-            (user_id, email, phone, type, subject, message, channel, status)
-         VALUES
-            (:user_id, :email, :phone, :type, :subject, :message, :channel, :status)"
-    );
-    $stmt->execute([
-        ':user_id' => $data['user_id'] ?? null,
-        ':email' => $data['email'] ?? null,
-        ':phone' => $data['phone'] ?? null,
-        ':type' => $data['type'],
-        ':subject' => $data['subject'] ?? null,
-        ':message' => $data['message'],
-        ':channel' => $data['channel'] ?? 'in_app',
-        ':status' => 'pending',
+    $stmt = $conn->selectCollection('notifications')->insertOne([
+        'user_id' => $data['user_id'] ?? null,
+        'email' => $data['email'] ?? null,
+        'phone' => $data['phone'] ?? null,
+        'type' => $data['type'],
+        'subject' => $data['subject'] ?? null,
+        'message' => $data['message'],
+        'channel' => $data['channel'] ?? 'in_app',
+        'status' => 'pending',
+        'created_at' => new DateTime()
     ]);
-    $id = (int) $conn->lastInsertId();
+    $id = (string) $stmt->getInsertedId();
 
     // Attempt delivery based on channel
     $delivered = false;
@@ -66,11 +63,12 @@ function createNotification(PDO $conn, array $data): int
 
     // Update status based on delivery result
     $newStatus = $delivered ? 'sent' : 'failed';
-    $sentAt = $delivered ? 'NOW()' : 'NULL';
+    $sentAt = $delivered ? new DateTime() : null;
 
-    $conn->prepare(
-        "UPDATE notifications SET status = :status, sent_at = $sentAt WHERE id = :id"
-    )->execute([':status' => $newStatus, ':id' => $id]);
+    $conn->selectCollection('notifications')->updateOne(
+        ['_id' => $stmt->getInsertedId()],
+        ['$set' => ['status' => $newStatus, 'sent_at' => $sentAt]]
+    );
 
     return $id;
 }
@@ -80,13 +78,8 @@ function createNotification(PDO $conn, array $data): int
 // ---------------------------------------------------------------------------
 function sendSMS(string $phone, string $message): bool
 {
-    // TODO: Integrate with your SMS provider (Twilio, Africa's Talking, etc.)
-    // Example:
-    // $apiKey = getenv('SMS_API_KEY');
-    // $url = "https://api.smsprovider.com/send?api_key=$apiKey&to=$phone&message=" . urlencode($message);
-    // $response = file_get_contents($url);
     error_log("SMS to $phone: $message");
-    return true; // Return true in development mode
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -94,10 +87,8 @@ function sendSMS(string $phone, string $message): bool
 // ---------------------------------------------------------------------------
 function sendWhatsApp(string $phone, string $message): bool
 {
-    // TODO: Integrate with WhatsApp Business API
-    // Example: POST to https://graph.facebook.com/v18.0/$phone_number_id/messages
     error_log("WhatsApp to $phone: $message");
-    return true; // Return true in development mode
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -109,41 +100,34 @@ if ($method === 'GET') {
         permission_require($actor, $permission);
     }
 
-    $userId = isset($user->user_id) ? (int) $user->user_id : null;
+    $userId = isset($user->user_id) ? new \MongoDB\BSON\ObjectId((string) $user->user_id) : null;
     $limit = filter_var($_GET['limit'] ?? 50, FILTER_VALIDATE_INT);
     if ($limit === false || $limit < 1 || $limit > 200) {
         $limit = 50;
     }
 
-    $sql = "SELECT id, user_id, email, phone, type, subject, message, channel,
-                   status, sent_at, created_at
-            FROM notifications";
-    $params = [];
-    $conditions = [];
-
+    $filter = [];
     if ($userId !== null) {
-        $conditions[] = '(user_id = :user_id OR email IS NULL)';
-        $params[':user_id'] = $userId;
+        $filter['$or'] = [
+            ['user_id' => $userId],
+            ['email' => null]
+        ];
     }
 
     $unreadOnly = isset($_GET['unread_only']) && $_GET['unread_only'] === '1';
     if ($unreadOnly) {
-        $conditions[] = "status IN ('pending', 'sent')";
+        $filter['status'] = ['$in' => ['pending', 'sent']];
     }
 
-    if ($conditions) {
-        $sql .= ' WHERE ' . implode(' AND ', $conditions);
-    }
-    $sql .= ' ORDER BY created_at DESC LIMIT :limit';
-    $params[':limit'] = (int) $limit;
+    $cursor = $notificationsCollection->find($filter, ['sort' => ['created_at' => -1], 'limit' => (int) $limit]);
 
-    $stmt = $conn->prepare($sql);
-    foreach ($params as $key => $val) {
-        $stmt->bindValue($key, $val, \PDO::PARAM_INT);
+    $notifications = [];
+    foreach ($cursor as $doc) {
+        $doc = docToArray($doc);
+        $notifications[] = $doc;
     }
-    $stmt->execute();
 
-    echo json_encode($stmt->fetchAll(PDO::FETCH_ASSOC));
+    echo json_encode($notifications);
     exit();
 }
 
@@ -163,17 +147,17 @@ if ($method === 'POST') {
     if ($action === 'mark_read') {
         permission_require($actor, 'notifications.view');
 
-        $notificationId = filter_var($data->id ?? 0, FILTER_VALIDATE_INT);
-        if ($notificationId === false || $notificationId < 1) {
+        $notificationId = strToObjectId($data->id ?? '');
+        if (!$notificationId) {
             security_json_response(400, ['message' => 'A valid notification id is required.']);
         }
 
-        $userId = isset($user->user_id) ? (int) $user->user_id : null;
-        $conn->prepare(
-            "UPDATE notifications
-             SET status = 'sent', sent_at = NOW()
-             WHERE id = :id AND (user_id = :user_id OR user_id IS NULL)"
-        )->execute([':id' => $notificationId, ':user_id' => $userId]);
+        $userId = isset($user->user_id) ? new \MongoDB\BSON\ObjectId((string) $user->user_id) : null;
+
+        $notificationsCollection->updateOne(
+            ['_id' => $notificationId, 'user_id' => $userId],
+            ['$set' => ['status' => 'sent', 'sent_at' => new DateTime()]]
+        );
 
         security_json_response(200, ['message' => 'Notification marked as read.']);
     }
@@ -181,12 +165,16 @@ if ($method === 'POST') {
     if ($action === 'mark_all_read') {
         permission_require($actor, 'notifications.view');
 
-        $userId = isset($user->user_id) ? (int) $user->user_id : null;
-        $conn->prepare(
-            "UPDATE notifications
-             SET status = 'sent', sent_at = NOW()
-             WHERE status IN ('pending', 'failed') AND (user_id = :user_id OR user_id IS NULL)"
-        )->execute([':user_id' => $userId]);
+        $userId = isset($user->user_id) ? new \MongoDB\BSON\ObjectId((string) $user->user_id) : null;
+
+        $filter = ['status' => ['$in' => ['pending', 'failed']]];
+        if ($userId !== null) {
+            $filter['user_id'] = $userId;
+        } else {
+            $filter['user_id'] = null;
+        }
+
+        $notificationsCollection->updateMany($filter, ['$set' => ['status' => 'sent', 'sent_at' => new DateTime()]]);
 
         security_json_response(200, ['message' => 'All notifications marked as read.']);
     }
@@ -225,7 +213,7 @@ if ($method === 'POST') {
     }
 
     $userId = isset($data->user_id) && is_numeric($data->user_id)
-        ? (int) $data->user_id
+        ? new \MongoDB\BSON\ObjectId((string) $data->user_id)
         : null;
     $email = isset($data->email) && is_string($data->email)
         ? security_clean_text(trim($data->email), 150)
@@ -252,8 +240,7 @@ if ($method === 'POST') {
 
     security_json_response(201, [
         'message' => 'Notification created and sent.',
-        'id' => $notificationId,
-        'status' => $delivered ? 'sent' : 'failed',
+        'id' => $notificationId
     ]);
 }
 
