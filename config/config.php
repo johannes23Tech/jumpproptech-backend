@@ -19,6 +19,10 @@ if (file_exists(__DIR__ . '/../.env')) {
 }
 
 // 2. Security headers (defence in depth; mirror these at the web server).
+error_reporting(E_ALL);
+ini_set('display_errors', 1);
+ini_set('display_startup_errors', 1);
+
 if (!headers_sent()) {
     header_remove('X-Powered-By');
     header('X-Content-Type-Options: nosniff');
