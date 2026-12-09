@@ -1,10 +1,10 @@
 <?php
-require_once '../config/db.php';
-require_once '../config/mailer.php';
-require_once '../config/security.php';
-require_once '../config/audit.php';
-require_once '../config/permissions.php';
-require_once '../middleware/check_role.php';
+require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../config/mailer.php';
+require_once __DIR__ . '/../config/security.php';
+require_once __DIR__ . '/../config/audit.php';
+require_once __DIR__ . '/../config/permissions.php';
+require_once __DIR__ . '/../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -23,45 +23,39 @@ if ((!$rentId || $rentId < 1) && $receiptNumber === '') {
 
 // Resolve the record from the database. The recipient email is never taken
 // from the request: it is the tenant's registered address.
-$query = "SELECT r.id, r.receipt_number, r.status, r.amount, r.paid_date,
-                 t.user_id AS tenant_user_id,
-                 t.owner_id AS tenant_owner_id,
-                 tu.email AS tenant_email,
-                 p.landlord_id AS property_landlord_id,
-                 p.agent_id AS property_agent_id
-          FROM rent_records r
-          JOIN tenants t ON r.tenant_id = t.id
-          LEFT JOIN units un ON r.unit_id = un.id
-          LEFT JOIN properties p ON un.property_id = p.id
-          LEFT JOIN users tu ON t.user_id = tu.id
-          WHERE ";
-
-$params = [];
-if ($rentId) {
-    $query .= "r.id = :rent_id";
-    $params[':rent_id'] = $rentId;
-} else {
-    $query .= "r.receipt_number = :receipt_number";
-    $params[':receipt_number'] = $receiptNumber;
+$rentCol = getCollection('rent_records');
+$filter = $rentId ? ['legacy_id' => (int) $rentId] : ['receipt_number' => $receiptNumber];
+$rentRecord = $rentCol->findOne($filter);
+if (!$rentRecord) {
+    security_json_response(404, ["message" => "Receipt not found."]);
 }
-$query .= " LIMIT 1";
+$rentRecord = docToArray($rentRecord);
 
-$stmt = $conn->prepare($query);
-$stmt->execute($params);
-$record = $stmt->fetch(PDO::FETCH_ASSOC);
+$tenant = getCollection('tenants')->findOne(['legacy_id' => (int) ($rentRecord['tenant_id'] ?? 0)]);
+$tenant = $tenant ? docToArray($tenant) : null;
+$tenantUser = $tenant ? getCollection('users')->findOne(['legacy_id' => (int) ($tenant['user_id'] ?? 0)]) : null;
+$unit = !empty($rentRecord['unit_id']) ? getCollection('units')->findOne(['legacy_id' => (int) $rentRecord['unit_id']]) : null;
+
+$record = [
+    'id' => (int) ($rentRecord['legacy_id'] ?? 0),
+    'receipt_number' => $rentRecord['receipt_number'] ?? null,
+    'status' => $rentRecord['status'] ?? null,
+    'amount' => $rentRecord['amount'] ?? 0,
+    'paid_date' => normalize_bson($rentRecord['paid_date'] ?? null),
+    'tenant_user_id' => $tenant ? (int) ($tenant['user_id'] ?? 0) : null,
+    'tenant_email' => $tenantUser['email'] ?? ($tenant['email'] ?? null),
+];
 
 // Authorization: the tenant may request their own receipt; staff need
 // payments.view and see the company-wide register.
 $allowed = false;
-if ($record) {
-    if ($user->role === 'tenant') {
-        $allowed = (int) $record['tenant_user_id'] === (int) $user->user_id;
-    } elseif (permission_can($actor, 'payments.view')) {
-        $allowed = true;
-    }
+if ($user->role === 'tenant') {
+    $allowed = (int) $record['tenant_user_id'] === (int) $user->user_id;
+} elseif (permission_can($actor, 'payments.view')) {
+    $allowed = true;
 }
 
-if (!$record || !$allowed) {
+if (!$allowed) {
     security_json_response(404, ["message" => "Receipt not found."]);
 }
 
@@ -74,7 +68,7 @@ if (empty($record['tenant_email']) || !security_is_email($record['tenant_email']
 }
 
 // Cap outbound receipt emails per user to prevent mail abuse.
-$retryAfter = security_rate_limit_retry($conn, 'send_receipt', (string) $user->user_id);
+$retryAfter = security_rate_limit_retry('send_receipt', (string) $user->user_id);
 if ($retryAfter > 0) {
     security_json_response(
         429,
@@ -107,10 +101,10 @@ $emailBody = "
 $emailSent = sendEmail($record['tenant_email'], $subject, $emailBody);
 
 // Count this send whether it succeeded or not.
-security_rate_limit_hit($conn, 'send_receipt', (string) $user->user_id, 10, 900, 900);
+security_rate_limit_hit('send_receipt', (string) $user->user_id, 10, 900, 900);
 
 if ($emailSent) {
-    audit_log($conn, (int) $user->user_id, 'receipt.emailed', [
+    audit_log((int) $user->user_id, 'receipt.emailed', [
         'entity_type' => 'rent_record',
         'entity_id' => (int) $record['id'],
         'meta' => ['receipt_number' => $record['receipt_number']],
@@ -118,7 +112,7 @@ if ($emailSent) {
     security_json_response(200, ["message" => "Receipt emailed successfully!"]);
 }
 
-audit_log($conn, (int) $user->user_id, 'receipt.email_failed', [
+audit_log((int) $user->user_id, 'receipt.email_failed', [
     'entity_type' => 'rent_record',
     'entity_id' => (int) $record['id'],
     'outcome' => 'failure',

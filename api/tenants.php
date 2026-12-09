@@ -1,10 +1,10 @@
 <?php
-require_once '../config/db.php';
-require_once '../config/security.php';
-require_once '../config/audit.php';
-require_once '../config/permissions.php';
-require_once '../config/leases.php';
-require_once '../middleware/check_role.php';
+require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../config/security.php';
+require_once __DIR__ . '/../config/audit.php';
+require_once __DIR__ . '/../config/permissions.php';
+require_once __DIR__ . '/../config/leases.php';
+require_once __DIR__ . '/../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -53,7 +53,7 @@ if ($method === 'GET') {
         $tenants[] = $t;
     }
 
-    echo json_encode($tenants);
+    json_out($tenants);
     exit();
 }
 
@@ -100,7 +100,7 @@ if ($method === 'POST') {
 
     if (!is_object($data) || empty($data->name) || empty($data->email) || empty($data->password) || empty($data->unit_id)) {
         http_response_code(400);
-        echo json_encode(["message" => "Name, email, password and unit are required."]);
+        json_out(["message" => "Name, email, password and unit are required."]);
         exit();
     }
 
@@ -110,7 +110,7 @@ if ($method === 'POST') {
 
     if ($name === '' || !security_is_email($email)) {
         http_response_code(400);
-        echo json_encode(["message" => "A valid name and email are required."]);
+        json_out(["message" => "A valid name and email are required."]);
         exit();
     }
 
@@ -158,7 +158,7 @@ if ($method === 'POST') {
     $existingUser = $usersCol->findOne(['email' => $email]);
     if ($existingUser) {
         http_response_code(400);
-        echo json_encode(["message" => "This email is already registered to a user. Please use a different email."]);
+        json_out(["message" => "This email is already registered to a user. Please use a different email."]);
         exit();
     }
 
@@ -272,7 +272,7 @@ if ($method === 'POST') {
         'meta' => ['unit_id' => (string) $unitId, 'owner_id' => (int) $ownerId],
     ]);
 
-    echo json_encode(["message" => "Tenant and User Account created successfully."]);
+    json_out(["message" => "Tenant and User Account created successfully."]);
 }
 
 security_json_response(405, ["message" => "Method not allowed."]);

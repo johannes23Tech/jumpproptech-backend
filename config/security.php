@@ -1,9 +1,5 @@
 <?php
-// config/security.php — MongoDB native (Azure/MySQL removed)
-//
-// Shared client-side security validation + DB-backed rate limiting
-// using MongoDB collections instead of MySQL PDO.
-
+// config/security.php — MongoDB native
 declare(strict_types=1);
 
 require_once __DIR__ . '/config.php';
@@ -15,9 +11,6 @@ const SECURITY_PASSWORD_MIN = 8;
 const SECURITY_PASSWORD_MAX = 12;
 const SECURITY_PASSWORD_MAX_BYTES = 72;
 
-/**
- * Emit a JSON response and stop.
- */
 function security_json_response(int $status, array $payload, array $headers = []): void
 {
     http_response_code($status);
@@ -27,13 +20,10 @@ function security_json_response(int $status, array $payload, array $headers = []
     foreach ($headers as $name => $value) {
         header($name . ': ' . $value);
     }
-    echo json_encode($payload);
+    echo json_encode(normalize_bson($payload));
     exit();
 }
 
-/**
- * Best-effort client IP.
- */
 function security_client_ip(): string
 {
     $remote = (string) ($_SERVER['REMOTE_ADDR'] ?? '');
@@ -202,9 +192,7 @@ function security_sanitize_filename(string $value, int $maxLength = 80): string
     return substr($value, 0, $maxLength);
 }
 
-// ---------------------------------------------------------------------------
-// Rate limiting (MongoDB)
-// ---------------------------------------------------------------------------
+// --- Rate Limiting (MongoDB) ---
 
 function security_rate_key(string $identifier): string
 {
@@ -213,8 +201,7 @@ function security_rate_key(string $identifier): string
 
 function security_rate_limits_table(): bool
 {
-    // MongoDB collections are created on first insert; nothing to pre-create.
-    return true;
+    return true; // MongoDB collections created on first insert
 }
 
 function security_rate_limit_retry(string $bucket, string $identifier): int
@@ -224,7 +211,7 @@ function security_rate_limit_retry(string $bucket, string $identifier): int
         $now = new DateTime();
         $doc = $col->findOne([
             'bucket' => $bucket,
-            'identifier' => security_rate_key($identifier),
+            'identifier' => hash('sha256', $identifier),
             'locked_until' => ['$gt' => $now],
         ]);
         if ($doc) {
@@ -250,7 +237,7 @@ function security_rate_limit_hit(string $bucket, string $identifier, int $maxAtt
         $windowStart = (clone $now)->modify('-' . $windowSeconds . ' seconds');
         $lockUntil = (clone $now)->modify('+' . $lockSeconds . ' seconds');
 
-        // Atomic upsert: increment attempts, set window_start
+        // Per-phone/IP
         $col->updateOne(
             ['bucket' => $bucket, 'identifier' => $key],
             [
@@ -268,9 +255,12 @@ function security_rate_limit_hit(string $bucket, string $identifier, int $maxAtt
                 ['bucket' => $bucket, 'identifier' => $key],
                 ['$set' => ['locked_until' => $lockUntil]]
             );
-            return $lockSeconds;
         }
-        return 0;
+
+        return max(
+            $attempts >= $maxAttempts ? $lockSeconds : 0,
+            0
+        );
     } catch (Throwable $e) {
         error_log('Rate limit update failed: ' . $e->getMessage());
         return 0;
@@ -287,13 +277,11 @@ function security_rate_limit_clear(string $bucket, string $identifier): void
     }
 }
 
-// ---------------------------------------------------------------------------
-// Token revocation (MongoDB)
-// ---------------------------------------------------------------------------
+// --- Token Revocation (MongoDB) ---
 
 function security_revoked_tokens_table(): bool
 {
-    return true; // MongoDB collections created on first insert
+    return true;
 }
 
 function security_revoke_token(string $jti, int $expiresAt): bool

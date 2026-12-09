@@ -1,11 +1,11 @@
 <?php
 // POST /api/auth/mfa_disable.php - turn MFA off (password + current code).
-require_once '../../config/db.php';
-require_once '../../config/security.php';
-require_once '../../config/audit.php';
-require_once '../../config/mfa.php';
-require_once '../../config/sessions.php';
-require_once '../../middleware/check_role.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/audit.php';
+require_once __DIR__ . '/../../config/mfa.php';
+require_once __DIR__ . '/../../config/sessions.php';
+require_once __DIR__ . '/../../middleware/check_role.php';
 
 const MFA_DISABLE_MAX_ATTEMPTS = 5;
 const MFA_DISABLE_WINDOW = 900;
@@ -26,7 +26,7 @@ if ($password === '' || $code === '') {
     security_json_response(400, ["message" => "Your password and a current code are required."]);
 }
 
-$retryAfter = security_rate_limit_retry($conn, 'mfa_disable', (string) $userId);
+$retryAfter = security_rate_limit_retry('mfa_disable', (string) $userId);
 if ($retryAfter > 0) {
     security_json_response(
         429,
@@ -35,7 +35,7 @@ if ($retryAfter > 0) {
     );
 }
 
-$state = mfa_user_state($conn, $userId);
+$state = mfa_user_state($userId);
 if ($state === null) {
     security_json_response(503, ["message" => "Multi-factor authentication is temporarily unavailable."]);
 }
@@ -43,9 +43,11 @@ if (empty($state['enabled'])) {
     security_json_response(409, ["message" => "Multi-factor authentication is not enabled."]);
 }
 
-$stmt = $conn->prepare("SELECT password_hash FROM users WHERE id = :id LIMIT 1");
-$stmt->execute([':id' => $userId]);
-$hash = (string) $stmt->fetchColumn();
+$account = getCollection('users')->findOne(
+    ['legacy_id' => $userId],
+    ['projection' => ['password_hash' => 1]]
+);
+$hash = (string) ($account['password_hash'] ?? '');
 
 $verified = $hash !== '' && password_verify($password, $hash);
 $usedStep = null;
@@ -54,15 +56,14 @@ if ($verified) {
     if (preg_match('/^\d{6}$/', $code)) {
         // Verification is enough: MFA is being removed, so recording the step
         // would only burn a code the user may still need on another device.
-        $verified = mfa_verify_code((string) $state['secret'], $code, $usedStep);
+        $verified = mfa_verify_code((string) ($state['secret'] ?? ''), $code, $usedStep);
     } else {
-        $verified = mfa_consume_recovery_code($conn, $userId, $code);
+        $verified = mfa_consume_recovery_code($userId, $code);
     }
 }
 
 if (!$verified) {
     $lockSeconds = security_rate_limit_hit(
-        $conn,
         'mfa_disable',
         (string) $userId,
         MFA_DISABLE_MAX_ATTEMPTS,
@@ -70,7 +71,7 @@ if (!$verified) {
         MFA_DISABLE_LOCK
     );
 
-    audit_log($conn, $userId, 'auth.mfa.disable_failed', [
+    audit_log($userId, 'auth.mfa.disable_failed', [
         'outcome' => $lockSeconds > 0 ? 'denied' : 'failure',
         'entity_type' => 'user',
         'entity_id' => $userId,
@@ -90,34 +91,36 @@ if (!$verified) {
 try {
     // Disabling a second factor is a security downgrade: invalidate every
     // existing session and hand the current device a fresh token.
-    $conn->beginTransaction();
+    $usersCol = getCollection('users');
 
-    $update = $conn->prepare(
-        "UPDATE users SET mfa_enabled = 0, mfa_secret = NULL,
-                          mfa_recovery_codes = NULL, mfa_last_step = NULL,
-                          token_version = token_version + 1
-         WHERE id = :id"
+    $usersCol->updateOne(
+        ['legacy_id' => $userId],
+        [
+            '$set' => [
+                'mfa_enabled' => 0,
+                'mfa_secret' => null,
+                'mfa_recovery_codes' => null,
+                'mfa_last_step' => null,
+                'updated_at' => new DateTime(),
+            ],
+            '$inc' => ['token_version' => 1],
+        ]
     );
-    $update->execute([':id' => $userId]);
 
-    $versionStmt = $conn->prepare("SELECT token_version, role FROM users WHERE id = :id LIMIT 1");
-    $versionStmt->execute([':id' => $userId]);
-    $row = $versionStmt->fetch(PDO::FETCH_ASSOC);
-
-    $conn->commit();
+    $row = $usersCol->findOne(
+        ['legacy_id' => $userId],
+        ['projection' => ['token_version' => 1, 'role' => 1]]
+    );
 } catch (Throwable $e) {
-    if ($conn->inTransaction()) {
-        $conn->rollBack();
-    }
     error_log('MFA disable failed: ' . $e->getMessage());
     security_json_response(500, ["message" => "Multi-factor authentication could not be disabled."]);
 }
 
-security_rate_limit_clear($conn, 'mfa_disable', (string) $userId);
+security_rate_limit_clear('mfa_disable', (string) $userId);
 
-session_revoke_all_for_user($conn, $userId, 'mfa_disabled');
+session_revoke_all_for_user($userId, 'mfa_disabled');
 
-audit_log($conn, $userId, 'auth.mfa.disabled', [
+audit_log($userId, 'auth.mfa.disabled', [
     'entity_type' => 'user',
     'entity_id' => $userId,
     'meta' => ['sessions_invalidated' => true],
@@ -128,7 +131,7 @@ $mint = jwt_mint_access_token([
     'role' => $row['role'] ?? $user->role,
     'token_version' => (int) ($row['token_version'] ?? 0),
 ]);
-session_record($conn, $mint);
+session_record($mint);
 
 security_json_response(200, [
     "message" => "Multi-factor authentication has been disabled. Other sessions have been signed out.",

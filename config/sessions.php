@@ -1,9 +1,4 @@
 <?php
-// config/sessions.php — MongoDB native (Azure/MySQL removed)
-//
-// Session issuance tracking for the Super Admin Control Center.
-// Best-effort: failures must never break authentication.
-
 require_once __DIR__ . '/security.php';
 
 function session_jti_hash(string $jti): string
@@ -11,11 +6,6 @@ function session_jti_hash(string $jti): string
     return hash('sha256', $jti);
 }
 
-/**
- * Record an issued access token/session.
- *
- * @param array $mint {jti, iat, exp, user_id}
- */
 function session_record(array $mint): void
 {
     try {
@@ -48,9 +38,6 @@ function session_record(array $mint): void
     }
 }
 
-/**
- * Mark a session revoked (by jti).
- */
 function session_mark_revoked(string $jti, string $reason = 'revoked'): void
 {
     try {
@@ -67,9 +54,6 @@ function session_mark_revoked(string $jti, string $reason = 'revoked'): void
     }
 }
 
-/**
- * Mark all sessions for a user as revoked.
- */
 function session_revoke_all_for_user(int $userId, string $reason = 'all_sessions_revoked'): void
 {
     try {

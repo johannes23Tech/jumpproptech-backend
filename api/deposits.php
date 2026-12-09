@@ -6,12 +6,12 @@
 // GET  ?tenant_id=<id>  ledger plus computed position (permission: deposits.view)
 // POST { id|tenant_id, action } (permission: deposits.manage)
 
-require_once '../config/db.php';
-require_once '../config/security.php';
-require_once '../config/audit.php';
-require_once '../config/permissions.php';
-require_once '../config/leases.php';
-require_once '../middleware/check_role.php';
+require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../config/security.php';
+require_once __DIR__ . '/../config/audit.php';
+require_once __DIR__ . '/../config/permissions.php';
+require_once __DIR__ . '/../config/leases.php';
+require_once __DIR__ . '/../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -59,7 +59,7 @@ if ($method === 'GET') {
         $tenant['summary'] = deposit_summary((int) $tenantId);
         $tenant['transactions'] = deposit_transactions((int) $tenantId);
 
-        echo json_encode($tenant);
+        json_out($tenant);
         exit();
     }
 
@@ -72,7 +72,7 @@ if ($method === 'GET') {
         $rows[] = $row;
     }
 
-    echo json_encode($rows);
+    json_out($rows);
     exit();
 }
 

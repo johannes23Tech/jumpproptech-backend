@@ -4,11 +4,11 @@
 // Super Admin Control Center: audited data export (CSV/JSON download).
 // GET ?type=accounts|audit&format=csv|json&... (same filters as source endpoints, limited)
 
-require_once '../../config/db.php';
-require_once '../../config/security.php';
-require_once '../../config/audit.php';
-require_once '../../config/permissions.php';
-require_once '../../middleware/check_role.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/audit.php';
+require_once __DIR__ . '/../../config/permissions.php';
+require_once __DIR__ . '/../../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -29,57 +29,46 @@ $data = [];
 $filename = 'export';
 
 if ($type === 'accounts') {
-    $stmt = $conn->query(
-        "SELECT u.id, u.full_name, u.email, u.phone, u.role, u.staff_role, u.account_type,
-                u.is_active, u.created_at, u.mfa_enabled, u.token_version, u.company_id
-         FROM users u
-         ORDER BY u.id DESC
-         LIMIT 5000"
-    );
-    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
-    foreach ($rows as $r) {
+    $cursor = getCollection('users')->find([], ['sort' => ['legacy_id' => -1], 'limit' => 5000]);
+    foreach ($cursor as $r) {
+        $r = docToArray($r);
         $data[] = [
-            'id' => (int) $r['id'],
-            'full_name' => $r['full_name'],
-            'email' => $r['email'],
-            'phone' => $r['phone'],
+            'id' => (int) ($r['legacy_id'] ?? 0),
+            'full_name' => $r['full_name'] ?? null,
+            'email' => $r['email'] ?? null,
+            'phone' => $r['phone'] ?? $r['phone_number'] ?? null,
             'effective_role' => permission_role_for_user($r),
-            'account_type' => ($r['role'] === 'tenant' || $r['account_type'] === 'tenant') ? 'tenant' : 'staff',
+            'account_type' => (($r['role'] ?? null) === 'tenant' || ($r['account_type'] ?? null) === 'tenant') ? 'tenant' : 'staff',
             'is_active' => (int) ($r['is_active'] ?? 1) === 1,
             'mfa_enabled' => (int) ($r['mfa_enabled'] ?? 0) === 1,
             'token_version' => (int) ($r['token_version'] ?? 0),
-            'company_id' => $r['company_id'],
-            'created_at' => $r['created_at'],
+            'company_id' => $r['company_id'] ?? null,
+            'created_at' => normalize_bson($r['created_at'] ?? null),
         ];
     }
     $filename = 'accounts_export';
 } elseif ($type === 'audit') {
-    $stmt = $conn->query(
-        "SELECT id, actor_user_id, actor_email, action, entity_type, entity_id, outcome, ip, user_agent, meta, created_at
-         FROM audit_logs
-         ORDER BY id DESC
-         LIMIT 10000"
-    );
-    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
-    foreach ($rows as $r) {
+    $cursor = getCollection('audit_logs')->find([], ['sort' => ['legacy_id' => -1], 'limit' => 10000]);
+    foreach ($cursor as $r) {
+        $r = docToArray($r);
         $data[] = [
-            'id' => (int) $r['id'],
-            'actor_user_id' => $r['actor_user_id'],
-            'actor_email' => $r['actor_email'],
-            'action' => $r['action'],
-            'entity_type' => $r['entity_type'],
-            'entity_id' => $r['entity_id'],
-            'outcome' => $r['outcome'],
-            'ip' => $r['ip'],
-            'user_agent' => $r['user_agent'],
-            'meta' => $r['meta'],
-            'created_at' => $r['created_at'],
+            'id' => (int) ($r['legacy_id'] ?? 0),
+            'actor_user_id' => $r['actor_user_id'] ?? null,
+            'actor_email' => $r['actor_email'] ?? null,
+            'action' => $r['action'] ?? null,
+            'entity_type' => $r['entity_type'] ?? null,
+            'entity_id' => $r['entity_id'] ?? null,
+            'outcome' => $r['outcome'] ?? null,
+            'ip' => $r['ip'] ?? null,
+            'user_agent' => $r['user_agent'] ?? null,
+            'meta' => $r['meta'] ?? null,
+            'created_at' => normalize_bson($r['created_at'] ?? null),
         ];
     }
     $filename = 'audit_export';
 }
 
-audit_log($conn, (int) $user->user_id, 'admin.data.exported', [
+audit_log((int) $user->user_id, 'admin.data.exported', [
     'entity_type' => 'export',
     'meta' => ['type' => $type, 'format' => $format, 'rows' => count($data)],
 ]);
@@ -88,7 +77,7 @@ $ts = gmdate('Ymd_His');
 if ($format === 'json') {
     header('Content-Type: application/json; charset=utf-8');
     header('Content-Disposition: attachment; filename="' . $filename . '_' . $ts . '.json"');
-    echo json_encode(['exported_at' => gmdate('c'), 'type' => $type, 'count' => count($data), 'rows' => $data], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    json_out(['exported_at' => gmdate('c'), 'type' => $type, 'count' => count($data), 'rows' => $data], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     exit();
 }
 

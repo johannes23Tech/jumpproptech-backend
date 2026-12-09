@@ -16,6 +16,6 @@ COPY deploy/nginx-security.conf /etc/nginx/snippets/jumpproptech-security.conf
 RUN chmod 644 DigiCertGlobalRootG2.crt.pem
 
 # Install PHP dependencies (ext-mongodb is pre-installed on the Render image)
-RUN composer install --no-interaction --no-scripts --no-suggest --ignore-platform-req=ext-mongodb
+RUN composer install --no-interaction --no-scripts --no-suggest --no-audit --ignore-platform-req=ext-mongodb
 
 EXPOSE 80

@@ -1,8 +1,8 @@
 <?php
-require_once '../../config/db.php';
-require_once '../../config/mailer.php';
-require_once '../../config/security.php';
-require_once '../../config/audit.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/mailer.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/audit.php';
 
 const FORGOT_IP_ATTEMPTS = 10;
 const FORGOT_EMAIL_ATTEMPTS = 5;
@@ -26,12 +26,12 @@ if (!security_is_email($email)) {
 }
 
 $retryAfter = max(
-    security_rate_limit_retry($conn, 'forgot_ip', $ip),
-    security_rate_limit_retry($conn, 'forgot_email', $email)
+    security_rate_limit_retry('forgot_ip', $ip),
+    security_rate_limit_retry('forgot_email', $email)
 );
 
 if ($retryAfter > 0) {
-    audit_log($conn, null, 'auth.password.reset_request_denied', [
+    audit_log(null, 'auth.password.reset_request_denied', [
         'actor_email' => $email,
         'outcome' => 'denied',
         'meta' => ['reason' => 'rate_limited'],
@@ -44,12 +44,12 @@ if ($retryAfter > 0) {
 }
 
 $lockSeconds = max(
-    security_rate_limit_hit($conn, 'forgot_ip', $ip, FORGOT_IP_ATTEMPTS, FORGOT_WINDOW, FORGOT_LOCK),
-    security_rate_limit_hit($conn, 'forgot_email', $email, FORGOT_EMAIL_ATTEMPTS, FORGOT_WINDOW, FORGOT_LOCK)
+    security_rate_limit_hit('forgot_ip', $ip, FORGOT_IP_ATTEMPTS, FORGOT_WINDOW, FORGOT_LOCK),
+    security_rate_limit_hit('forgot_email', $email, FORGOT_EMAIL_ATTEMPTS, FORGOT_WINDOW, FORGOT_LOCK)
 );
 
 if ($lockSeconds > 0) {
-    audit_log($conn, null, 'auth.password.reset_request_denied', [
+    audit_log(null, 'auth.password.reset_request_denied', [
         'actor_email' => $email,
         'outcome' => 'denied',
         'meta' => ['reason' => 'locked'],
@@ -62,24 +62,31 @@ if ($lockSeconds > 0) {
 }
 
 try {
-    $stmt = $conn->prepare("SELECT id FROM users WHERE email = :email LIMIT 1");
-    $stmt->execute([':email' => $email]);
-    $accountId = $stmt->fetchColumn();
+    $usersCol = getCollection('users');
+    $account = $usersCol->findOne(['email' => $email], ['projection' => ['legacy_id' => 1]]);
+    $accountId = $account ? (int) ($account['legacy_id'] ?? 0) : null;
 
     if ($accountId) {
+        $resets = getCollection('password_resets');
+        $now = new DateTime();
+
         // Housekeeping: drop tokens that are past their useful life.
-        $conn->exec("DELETE FROM password_resets WHERE created_at < DATE_SUB(NOW(), INTERVAL 1 DAY)");
+        $resets->deleteMany([
+            'created_at' => ['$lt' => (clone $now)->modify('-1 day')],
+        ]);
 
         $token = bin2hex(random_bytes(32));
         // Store only a hash of the token. A database leak must not reveal
         // usable reset links.
         $tokenHash = hash('sha256', $token);
 
-        $conn->prepare("DELETE FROM password_resets WHERE email = :email")
-            ->execute([':email' => $email]);
+        $resets->deleteMany(['email' => $email]);
 
-        $insert = $conn->prepare("INSERT INTO password_resets (email, token) VALUES (:email, :token)");
-        $insert->execute([':email' => $email, ':token' => $tokenHash]);
+        $resets->insertOne([
+            'email' => $email,
+            'token' => $tokenHash,
+            'created_at' => $now,
+        ]);
 
         $frontend = rtrim(getenv('FRONTEND_URL') ?: 'https://jumpproptech-frontend.vercel.app', '/');
         $resetLink = $frontend . "/reset-password?token=" . $token;
@@ -103,7 +110,7 @@ try {
         }
     }
 
-    audit_log($conn, $accountId ? (int) $accountId : null, 'auth.password.reset_requested', [
+    audit_log($accountId ? (int) $accountId : null, 'auth.password.reset_requested', [
         'actor_email' => $email,
         'meta' => ['account_exists' => (bool) $accountId],
     ]);

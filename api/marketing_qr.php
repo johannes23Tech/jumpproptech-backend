@@ -1,9 +1,9 @@
 <?php
-require_once '../config/db.php';
-require_once '../config/security.php';
-require_once '../config/audit.php';
-require_once '../config/permissions.php';
-require_once '../middleware/check_role.php';
+require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../config/security.php';
+require_once __DIR__ . '/../config/audit.php';
+require_once __DIR__ . '/../config/permissions.php';
+require_once __DIR__ . '/../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -38,7 +38,7 @@ if ($method === 'GET') {
         $qrCodes[] = $q;
     }
 
-    echo json_encode($qrCodes);
+    json_out($qrCodes);
     exit();
 }
 
@@ -67,7 +67,7 @@ if ($method === 'POST') {
             'entity_type' => 'marketing_qr',
             'entity_id' => (string) $id,
         ]);
-        echo json_encode(["message" => "Marketing QR revoked."]);
+        json_out(["message" => "Marketing QR revoked."]);
         exit();
     }
 

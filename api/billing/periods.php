@@ -12,12 +12,12 @@
 
 declare(strict_types=1);
 
-require_once '../config/db.php';
-require_once '../config/security.php';
-require_once '../config/audit.php';
-require_once '../config/permissions.php';
-require_once '../config/billing_period.php';
-require_once '../middleware/check_role.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/audit.php';
+require_once __DIR__ . '/../../config/permissions.php';
+require_once __DIR__ . '/../../config/billing_period.php';
+require_once __DIR__ . '/../../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -54,7 +54,7 @@ if ($isStaff && $targetTenantId !== null) {
 
 // Fetch rent records for the tenant, indexed by period key.
 $rentCol = getCollection('rent_records');
-$cursor = $rentCol->find(['tenant_id' => $targetTenantId])->sort(['month_for' => 1]);
+$cursor = $rentCol->find(['tenant_id' => $targetTenantId], ['sort' => ['month_for' => 1]]);
 
 $invoices = [];
 foreach ($cursor as $record) {
@@ -68,7 +68,7 @@ foreach ($cursor as $record) {
 // Build the period list server-side.
 $periods = billing_periods($invoices);
 
-echo json_encode([
+json_out([
     'currentPeriodKey' => currentPeriodKey(),
     'periods' => $periods,
 ]);

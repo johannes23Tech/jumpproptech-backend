@@ -7,13 +7,13 @@
 // GET   ?q=&type=all|staff|tenant&status=all|active|inactive&role=&limit=&offset=
 // POST  { id, action: activate|deactivate|force_logout|reset_mfa|change_role|trigger_password_reset, ... }
 
-require_once '../../config/db.php';
-require_once '../../config/security.php';
-require_once '../../config/audit.php';
-require_once '../../config/permissions.php';
-require_once '../../config/sessions.php';
-require_once '../../config/mailer.php';
-require_once '../../middleware/check_role.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/audit.php';
+require_once __DIR__ . '/../../config/permissions.php';
+require_once __DIR__ . '/../../config/sessions.php';
+require_once __DIR__ . '/../../config/mailer.php';
+require_once __DIR__ . '/../../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -26,6 +26,17 @@ function cc_bool($v, ?bool $default = null): ?bool
     if ($v === null) return $default;
     $b = filter_var($v, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
     return $b === null ? $default : $b;
+}
+
+/** Latest audit-log entry for a user, optionally filtered by action. */
+function cc_last_audit(int $userId, ?string $action = null): ?array
+{
+    $filter = ['actor_user_id' => $userId];
+    if ($action !== null) {
+        $filter['action'] = $action;
+    }
+    $doc = getCollection('audit_logs')->findOne($filter, ['sort' => ['created_at' => -1]]);
+    return $doc ? docToArray($doc) : null;
 }
 
 if ($method === 'GET') {
@@ -42,119 +53,93 @@ if ($method === 'GET') {
     if ($limit > 200) $limit = 200;
     if ($offset === false || $offset < 0) $offset = 0;
 
-    $where = [];
-    $params = [];
+    $filter = [];
 
     if ($type === 'staff') {
-        $where[] = "u.role <> 'tenant' AND u.account_type <> 'tenant'";
+        $filter['role'] = ['$ne' => 'tenant'];
+        $filter['account_type'] = ['$ne' => 'tenant'];
     } elseif ($type === 'tenant') {
-        $where[] = "(u.role = 'tenant' OR u.account_type = 'tenant')";
+        $filter['$or'] = [['role' => 'tenant'], ['account_type' => 'tenant']];
     }
 
     if ($status === 'active') {
-        $where[] = 'u.is_active = 1';
+        $filter['is_active'] = 1;
     } elseif ($status === 'inactive') {
-        $where[] = 'u.is_active = 0';
+        $filter['is_active'] = 0;
     }
 
     if ($role !== '' && in_array($role, array_merge(JPT_STAFF_ROLES, ['tenant']), true)) {
-        // Match canonical/effective role intent as best as possible.
-        $where[] = '(u.staff_role = :role_filter OR u.role = :role_filter2)';
-        $params[':role_filter'] = $role;
-        $params[':role_filter2'] = $role;
+        $filter['$and'] = [[
+            '$or' => [
+                ['staff_role' => $role],
+                ['role' => $role],
+            ],
+        ]];
     }
 
     if ($q !== '') {
-        $where[] = '(u.full_name LIKE :q1 OR u.email LIKE :q2 OR u.phone LIKE :q3 OR CAST(u.id AS CHAR) = :q4)';
-        $like = '%' . $q . '%';
-        $params[':q1'] = $like;
-        $params[':q2'] = $like;
-        $params[':q3'] = $like;
-        $params[':q4'] = $q;
+        $regex = ['$regex' => preg_quote($q, '/'), '$options' => 'i'];
+        $idFilter = ctype_digit($q) ? [['legacy_id' => (int) $q]] : [];
+        $filter['$or'] = array_merge([
+            ['full_name' => $regex],
+            ['email' => $regex],
+            ['phone' => $regex],
+            ['phone_number' => $regex],
+        ], $idFilter);
     }
 
-    $whereSql = $where ? ('WHERE ' . implode(' AND ', $where)) : '';
+    $usersCol = getCollection('users');
+    $tenantsCol = getCollection('tenants');
+    $unitsCol = getCollection('units');
+    $propertiesCol = getCollection('properties');
 
-    // Last successful login and last seen activity from audit logs.
-    $sql = "SELECT
-                u.id, u.company_id, u.full_name, u.email, u.phone,
-                u.role, u.staff_role, u.account_type, u.subscription_status,
-                u.is_active, u.created_at, u.token_version,
-                u.mfa_enabled,
-                (u.mfa_recovery_codes IS NOT NULL AND u.mfa_recovery_codes <> '') AS mfa_recovery_configured,
-                t.id AS tenant_id, t.unit_id AS tenant_unit_id, t.status AS tenancy_status,
-                t.monthly_rent AS tenant_monthly_rent,
-                un.unit_number AS tenant_unit_number,
-                p.id AS tenant_property_id, p.name AS tenant_property_name,
-                (SELECT MAX(created_at) FROM audit_logs al
-                  WHERE al.actor_user_id = u.id AND al.action = 'auth.login.success') AS last_login_at,
-                (SELECT MAX(created_at) FROM audit_logs al2
-                  WHERE al2.actor_user_id = u.id) AS last_activity_at,
-                (SELECT al3.ip FROM audit_logs al3
-                  WHERE al3.actor_user_id = u.id AND al3.action = 'auth.login.success'
-                  ORDER BY al3.created_at DESC LIMIT 1) AS last_login_ip,
-                (SELECT al4.user_agent FROM audit_logs al4
-                  WHERE al4.actor_user_id = u.id AND al4.action = 'auth.login.success'
-                  ORDER BY al4.created_at DESC LIMIT 1) AS last_login_user_agent
-            FROM users u
-            LEFT JOIN tenants t ON t.user_id = u.id
-            LEFT JOIN units un ON t.unit_id = un.id
-            LEFT JOIN properties p ON un.property_id = p.id
-            $whereSql
-            ORDER BY u.id DESC
-            LIMIT :limit OFFSET :offset";
-
-    $stmt = $conn->prepare($sql);
-    foreach ($params as $k => $v) {
-        $stmt->bindValue($k, $v);
-    }
-    $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
-    $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
-    $stmt->execute();
-    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+    $total = (int) $usersCol->countDocuments($filter);
 
     $accounts = [];
-    foreach ($rows as $row) {
+    foreach ($usersCol->find($filter, ['sort' => ['legacy_id' => -1], 'skip' => $offset, 'limit' => $limit]) as $row) {
+        $row = docToArray($row);
+        $userId = (int) ($row['legacy_id'] ?? 0);
         $effective = permission_role_for_user($row);
-        $isTenant = ($row['role'] === 'tenant' || $row['account_type'] === 'tenant');
+        $isTenant = (($row['role'] ?? null) === 'tenant' || ($row['account_type'] ?? null) === 'tenant');
+
+        $tenant = $isTenant ? $tenantsCol->findOne(['user_id' => (string) $userId]) : null;
+        $tenant = $tenant ? docToArray($tenant) : null;
+        $unit = $tenant && !empty($tenant['unit_id']) ? $unitsCol->findOne(['legacy_id' => (int) $tenant['unit_id']]) : null;
+        $property = $unit && !empty($unit['property_id']) ? $propertiesCol->findOne(['legacy_id' => (int) $unit['property_id']]) : null;
+
+        $lastLogin = cc_last_audit($userId, 'auth.login.success');
+        $lastActivity = cc_last_audit($userId);
+
         $accounts[] = [
-            'id' => (int) $row['id'],
+            'id' => $userId,
             'full_name' => (string) ($row['full_name'] ?? ''),
             'email' => (string) ($row['email'] ?? ''),
-            'phone' => $row['phone'],
+            'phone' => $row['phone'] ?? $row['phone_number'] ?? null,
             'company_id' => isset($row['company_id']) ? (int) $row['company_id'] : null,
-            'legacy_role' => $row['role'],
-            'staff_role' => $row['staff_role'],
+            'legacy_role' => $row['role'] ?? null,
+            'staff_role' => $row['staff_role'] ?? null,
             'effective_role' => $effective,
             'account_type' => $isTenant ? 'tenant' : 'staff',
             'is_active' => (int) ($row['is_active'] ?? 1) === 1,
-            'created_at' => $row['created_at'],
+            'created_at' => normalize_bson($row['created_at'] ?? null),
             'token_version' => (int) ($row['token_version'] ?? 0),
             'mfa_enabled' => (int) ($row['mfa_enabled'] ?? 0) === 1,
-            'mfa_recovery_configured' => (int) ($row['mfa_recovery_configured'] ?? 0) === 1,
-            'last_login_at' => $row['last_login_at'],
-            'last_activity_at' => $row['last_activity_at'],
-            'last_login_ip' => $row['last_login_ip'],
-            'last_login_user_agent' => $row['last_login_user_agent'],
+            'mfa_recovery_configured' => !empty($row['mfa_recovery_codes']),
+            'last_login_at' => $lastLogin ? normalize_bson($lastLogin['created_at'] ?? null) : null,
+            'last_activity_at' => $lastActivity ? normalize_bson($lastActivity['created_at'] ?? null) : null,
+            'last_login_ip' => $lastLogin['ip'] ?? null,
+            'last_login_user_agent' => $lastLogin['user_agent'] ?? null,
             'tenant' => $isTenant ? [
-                'tenant_id' => isset($row['tenant_id']) ? (int) $row['tenant_id'] : null,
-                'tenancy_status' => $row['tenancy_status'],
-                'unit_id' => isset($row['tenant_unit_id']) ? (int) $row['tenant_unit_id'] : null,
-                'unit_number' => $row['tenant_unit_number'],
-                'property_id' => isset($row['tenant_property_id']) ? (int) $row['tenant_property_id'] : null,
-                'property_name' => $row['tenant_property_name'],
-                'monthly_rent' => $row['tenant_monthly_rent'],
+                'tenant_id' => $tenant ? (int) ($tenant['legacy_id'] ?? 0) : null,
+                'tenancy_status' => $tenant['status'] ?? null,
+                'unit_id' => $tenant ? (int) ($tenant['unit_id'] ?? 0) : null,
+                'unit_number' => $unit['unit_number'] ?? null,
+                'property_id' => $unit ? (int) ($unit['property_id'] ?? 0) : null,
+                'property_name' => $property['name'] ?? null,
+                'monthly_rent' => $tenant['monthly_rent'] ?? null,
             ] : null,
         ];
     }
-
-    $countSql = "SELECT COUNT(*) FROM users u $whereSql";
-    $countStmt = $conn->prepare($countSql);
-    foreach ($params as $k => $v) {
-        $countStmt->bindValue($k, $v);
-    }
-    $countStmt->execute();
-    $total = (int) $countStmt->fetchColumn();
 
     security_json_response(200, [
         'accounts' => $accounts,
@@ -177,17 +162,14 @@ if ($method === 'POST') {
         security_json_response(400, ['message' => 'A valid account id is required.']);
     }
 
-    $targetStmt = $conn->prepare(
-        "SELECT id, full_name, email, role, staff_role, account_type, is_active, token_version
-         FROM users WHERE id = :id LIMIT 1"
-    );
-    $targetStmt->execute([':id' => $targetId]);
-    $target = $targetStmt->fetch(PDO::FETCH_ASSOC);
+    $usersCol = getCollection('users');
+    $target = $usersCol->findOne(['legacy_id' => $targetId]);
     if (!$target) {
         security_json_response(404, ['message' => 'Account not found.']);
     }
+    $target = docToArray($target);
 
-    $targetIsTenant = ($target['role'] === 'tenant' || $target['account_type'] === 'tenant');
+    $targetIsTenant = (($target['role'] ?? null) === 'tenant' || ($target['account_type'] ?? null) === 'tenant');
     $targetEffective = permission_role_for_user($target);
 
     if ($action === 'activate' || $action === 'deactivate') {
@@ -196,53 +178,59 @@ if ($method === 'POST') {
             security_json_response(400, ['message' => 'You cannot deactivate your own account.']);
         }
 
-        $conn->prepare('UPDATE users SET is_active = :active WHERE id = :id')
-            ->execute([':active' => $activate ? 1 : 0, ':id' => $targetId]);
+        $set = ['is_active' => $activate ? 1 : 0, 'updated_at' => new DateTime()];
+        if (!$activate) {
+            $set['token_version'] = ((int) ($target['token_version'] ?? 0)) + 1;
+        }
+        $usersCol->updateOne(['legacy_id' => $targetId], ['$set' => $set]);
 
         if (!$activate) {
-            $conn->prepare('UPDATE users SET token_version = token_version + 1 WHERE id = :id')
-                ->execute([':id' => $targetId]);
-            session_revoke_all_for_user($conn, $targetId, 'account_deactivated');
+            session_revoke_all_for_user($targetId, 'account_deactivated');
         }
 
-        audit_log($conn, (int) $user->user_id, $activate ? 'admin.account.activated' : 'admin.account.deactivated', [
+        audit_log((int) $user->user_id, $activate ? 'admin.account.activated' : 'admin.account.deactivated', [
             'entity_type' => 'user',
             'entity_id' => $targetId,
-            'meta' => ['email' => $target['email'], 'reason' => security_clean_text($data->reason ?? '', 200)],
+            'meta' => ['email' => $target['email'] ?? null, 'reason' => security_clean_text($data->reason ?? '', 200)],
         ]);
 
         security_json_response(200, ['message' => $activate ? 'Account activated.' : 'Account deactivated and sessions revoked.']);
     }
 
     if ($action === 'force_logout') {
-        $conn->prepare('UPDATE users SET token_version = token_version + 1 WHERE id = :id')
-            ->execute([':id' => $targetId]);
-        session_revoke_all_for_user($conn, $targetId, 'admin_force_logout');
+        $usersCol->updateOne(
+            ['legacy_id' => $targetId],
+            ['$set' => ['token_version' => ((int) ($target['token_version'] ?? 0)) + 1, 'updated_at' => new DateTime()]]
+        );
+        session_revoke_all_for_user($targetId, 'admin_force_logout');
 
-        audit_log($conn, (int) $user->user_id, 'admin.account.force_logout', [
+        audit_log((int) $user->user_id, 'admin.account.force_logout', [
             'entity_type' => 'user',
             'entity_id' => $targetId,
-            'meta' => ['email' => $target['email']],
+            'meta' => ['email' => $target['email'] ?? null],
         ]);
 
         security_json_response(200, ['message' => 'All sessions revoked for this account.']);
     }
 
     if ($action === 'reset_mfa') {
-        if ($targetIsTenant && (int) ($target['mfa_enabled'] ?? 0) === 0) {
-            // still allow clearing fields defensively
-        }
-        $conn->prepare(
-            "UPDATE users SET mfa_enabled = 0, mfa_secret = NULL, mfa_recovery_codes = NULL, mfa_last_step = NULL,
-                              token_version = token_version + 1
-             WHERE id = :id"
-        )->execute([':id' => $targetId]);
-        session_revoke_all_for_user($conn, $targetId, 'admin_mfa_reset');
+        $usersCol->updateOne(
+            ['legacy_id' => $targetId],
+            ['$set' => [
+                'mfa_enabled' => 0,
+                'mfa_secret' => null,
+                'mfa_recovery_codes' => null,
+                'mfa_last_step' => null,
+                'token_version' => ((int) ($target['token_version'] ?? 0)) + 1,
+                'updated_at' => new DateTime(),
+            ]]
+        );
+        session_revoke_all_for_user($targetId, 'admin_mfa_reset');
 
-        audit_log($conn, (int) $user->user_id, 'admin.account.mfa_reset', [
+        audit_log((int) $user->user_id, 'admin.account.mfa_reset', [
             'entity_type' => 'user',
             'entity_id' => $targetId,
-            'meta' => ['email' => $target['email']],
+            'meta' => ['email' => $target['email'] ?? null],
         ]);
 
         security_json_response(200, ['message' => 'MFA reset and sessions revoked for this account.']);
@@ -262,21 +250,22 @@ if ($method === 'POST') {
         }
 
         $legacy = permission_legacy_role_for_staff($newRole);
-        $conn->prepare(
-            "UPDATE users SET staff_role = :staff_role, role = :legacy_role, token_version = token_version + 1
-             WHERE id = :id AND role <> 'tenant' AND account_type <> 'tenant'"
-        )->execute([
-            ':staff_role' => $newRole,
-            ':legacy_role' => $legacy,
-            ':id' => $targetId,
-        ]);
-        session_revoke_all_for_user($conn, $targetId, 'admin_role_changed');
+        $usersCol->updateOne(
+            ['legacy_id' => $targetId, 'role' => ['$ne' => 'tenant'], 'account_type' => ['$ne' => 'tenant']],
+            ['$set' => [
+                'staff_role' => $newRole,
+                'role' => $legacy,
+                'token_version' => ((int) ($target['token_version'] ?? 0)) + 1,
+                'updated_at' => new DateTime(),
+            ]]
+        );
+        session_revoke_all_for_user($targetId, 'admin_role_changed');
 
-        audit_log($conn, (int) $user->user_id, 'admin.account.role_changed', [
+        audit_log((int) $user->user_id, 'admin.account.role_changed', [
             'entity_type' => 'user',
             'entity_id' => $targetId,
             'meta' => [
-                'email' => $target['email'],
+                'email' => $target['email'] ?? null,
                 'from' => $targetEffective,
                 'to' => $newRole,
             ],
@@ -292,13 +281,19 @@ if ($method === 'POST') {
         }
 
         try {
-            $conn->exec("DELETE FROM password_resets WHERE created_at < DATE_SUB(NOW(), INTERVAL 1 DAY)");
+            $resets = getCollection('password_resets');
+            $now = new DateTime();
+            $resets->deleteMany(['created_at' => ['$lt' => (clone $now)->modify('-1 day')]]);
+
             $token = bin2hex(random_bytes(32));
             $tokenHash = hash('sha256', $token);
 
-            $conn->prepare('DELETE FROM password_resets WHERE email = :email')->execute([':email' => $email]);
-            $conn->prepare('INSERT INTO password_resets (email, token) VALUES (:email, :token)')
-                ->execute([':email' => $email, ':token' => $tokenHash]);
+            $resets->deleteMany(['email' => $email]);
+            $resets->insertOne([
+                'email' => $email,
+                'token' => $tokenHash,
+                'created_at' => $now,
+            ]);
 
             $frontend = rtrim(getenv('FRONTEND_URL') ?: 'https://jumpproptech-frontend.vercel.app', '/');
             $resetLink = $frontend . '/reset-password?token=' . $token;
@@ -321,7 +316,7 @@ if ($method === 'POST') {
             security_json_response(500, ['message' => 'Password reset could not be initiated.']);
         }
 
-        audit_log($conn, (int) $user->user_id, 'admin.account.password_reset_triggered', [
+        audit_log((int) $user->user_id, 'admin.account.password_reset_triggered', [
             'entity_type' => 'user',
             'entity_id' => $targetId,
             'meta' => ['email' => $email, 'email_sent' => (bool) $sent],

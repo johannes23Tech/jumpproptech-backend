@@ -1,9 +1,9 @@
 <?php
-require_once '../config/db.php';
-require_once '../config/security.php';
-require_once '../config/audit.php';
-require_once '../config/permissions.php';
-require_once '../middleware/check_role.php';
+require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../config/security.php';
+require_once __DIR__ . '/../config/audit.php';
+require_once __DIR__ . '/../config/permissions.php';
+require_once __DIR__ . '/../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -86,7 +86,7 @@ if ($method === 'GET') {
     $rentDoc = $rentTotal->current() ?: [];
     $totalRent = (float) ($rentDoc['total'] ?? 0);
 
-    echo json_encode([
+    json_out([
         "expenses" => $expenses,
         "total_rent" => round($totalRent, 2)
     ]);
@@ -143,7 +143,7 @@ if ($method === 'POST') {
                 'meta' => ['reason' => $reason],
             ]);
 
-            echo json_encode(["message" => "Expense reversed."]);
+            json_out(["message" => "Expense reversed."]);
             exit();
         }
 
@@ -184,7 +184,7 @@ if ($method === 'POST') {
             'meta' => ['reason' => $reason],
         ]);
 
-        echo json_encode(["message" => "Expense " . $data->action . "d."]);
+        json_out(["message" => "Expense " . $data->action . "d."]);
         exit();
     }
 

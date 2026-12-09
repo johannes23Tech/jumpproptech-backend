@@ -1,12 +1,12 @@
 <?php
 // GET /api/auth/mfa_status.php - is MFA enabled for the current account?
-require_once '../../config/db.php';
-require_once '../../config/security.php';
-require_once '../../config/mfa.php';
-require_once '../../middleware/check_role.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/mfa.php';
+require_once __DIR__ . '/../../middleware/check_role.php';
 
 $user = authenticate();
-$state = mfa_user_state($conn, (int) $user->user_id);
+$state = mfa_user_state((int) $user->user_id);
 
 if ($state === null) {
     security_json_response(503, ["message" => "Security settings are temporarily unavailable."]);

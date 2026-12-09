@@ -1,11 +1,4 @@
 <?php
-// config/mfa.php — MongoDB native (Azure/MySQL removed)
-//
-// Time-based one-time password (RFC 6238 / TOTP) multi-factor authentication.
-//
-// Pure-PHP TOTP algorithms are unchanged. Only DB read/write functions use
-// MongoDB collections instead of MySQL PDO.
-
 require_once __DIR__ . '/jwt.php';
 require_once __DIR__ . '/security.php';
 
@@ -15,30 +8,16 @@ use \Firebase\JWT\Key;
 const MFA_ISSUER = 'Jump PropTech';
 const MFA_PERIOD = 30;
 const MFA_DIGITS = 6;
-const MFA_CHALLENGE_TTL = 300; // 5 minutes to enter the code
+const MFA_CHALLENGE_TTL = 300;
 const MFA_RECOVERY_CODES = 10;
 
-/**
- * Tri-state schema check for MFA.
- * In MongoDB, collections are schemaless, so we check if any user document
- * has MFA fields. Returns true if the collection exists and has data.
- */
 function mfa_schema_status(): ?bool
 {
     static $status = null;
     if ($status !== null) {
         return $status;
     }
-
-    try {
-        $col = getCollection('users');
-        $count = $col->countDocuments(['mfa_enabled' => ['$exists' => true]], ['limit' => 1]);
-        $status = true; // MongoDB is schemaless; MFA can be enabled on any doc
-        return true;
-    } catch (Throwable $e) {
-        error_log('MFA schema read failed: ' . $e->getMessage());
-        return null;
-    }
+    return true; // MongoDB is schemaless
 }
 
 function mfa_ensure_schema(): bool
@@ -46,9 +25,6 @@ function mfa_ensure_schema(): bool
     return mfa_schema_status() === true;
 }
 
-/**
- * Current MFA state for a user.
- */
 function mfa_user_state(int $userId): ?array
 {
     $empty = [
@@ -62,14 +38,8 @@ function mfa_user_state(int $userId): ?array
         return null;
     }
 
-    $schema = mfa_schema_status();
-    if ($schema === null) {
-        return null;
-    }
-
     try {
         $col = getCollection('users');
-        // Users are stored with legacy_id as the MySQL auto-increment ID
         $doc = $col->findOne(['legacy_id' => $userId]);
         if (!$doc) {
             return null;
@@ -81,17 +51,13 @@ function mfa_user_state(int $userId): ?array
             'enabled' => (int) ($doc['mfa_enabled'] ?? 0) === 1,
             'secret' => $doc['mfa_secret'] ?? null,
             'last_step' => (int) ($doc['mfa_last_step'] ?? 0),
-            'recovery_codes' => is_array($codes) ? $codes : [],
+            'recovery_codes' => $codes ?? [],
         ];
     } catch (Throwable $e) {
         error_log('MFA state read failed: ' . $e->getMessage());
         return null;
     }
 }
-
-// ---------------------------------------------------------------------------
-// Base32 / TOTP (pure PHP, unchanged)
-// ---------------------------------------------------------------------------
 
 function mfa_base32_encode(string $bytes): string
 {
@@ -164,10 +130,10 @@ function mfa_totp_at(string $secret, int $timeSlice): string
 
     $hash = hash_hmac('sha1', pack('N*', 0) . pack('N*', $timeSlice), $key, true);
     $offset = ord($hash[19]) & 0x0F;
-    $code = ((ord($hash[$offset]) & 0x7F) << 24)
-        | ((ord($hash[$offset + 1]) & 0xFF) << 16)
-        | ((ord($hash[$offset + 2]) & 0xFF) << 8)
-        | (ord($hash[$offset + 3]) & 0xFF);
+    $code = (ord($hash[$offset]) & 0x7F) << 24 |
+        (ord($hash[$offset + 1]) & 0xFF) << 16 |
+        (ord($hash[$offset + 2]) & 0xFF) << 8 |
+        (ord($hash[$offset + 3]) & 0xFF);
 
     return str_pad((string) ($code % (10 ** MFA_DIGITS)), MFA_DIGITS, '0', STR_PAD_LEFT);
 }
@@ -205,10 +171,6 @@ function mfa_otpauth_uri(string $secret, string $account): string
     return 'otpauth://totp/' . $label . '?' . $query;
 }
 
-// ---------------------------------------------------------------------------
-// Recovery codes (pure PHP hashing; DB read/write via MongoDB)
-// ---------------------------------------------------------------------------
-
 function mfa_normalize_recovery_code(string $code): string
 {
     return strtoupper(preg_replace('/[^A-Za-z0-9]/', '', $code) ?? '');
@@ -234,12 +196,9 @@ function mfa_hash_recovery_codes(array $codes): string
             ['cost' => 10]
         );
     }
-    return json_encode($hashes) ?: '[]';
+    return json_encode($hashes);
 }
 
-/**
- * Consume a recovery code. MongoDB update with $pull is atomic.
- */
 function mfa_consume_recovery_code(int $userId, string $code): bool
 {
     $candidate = mfa_normalize_recovery_code($code);
@@ -274,7 +233,7 @@ function mfa_consume_recovery_code(int $userId, string $code): bool
         unset($hashes[$matchedIndex]);
         $col->updateOne(
             ['legacy_id' => $userId],
-            ['$set' => ['mfa_recovery_codes' => json_encode(array_values($hashes)) ?: '[]']]
+            ['$set' => ['mfa_recovery_codes' => json_encode($hashes)]]
         );
         return true;
     } catch (Throwable $e) {
@@ -283,9 +242,6 @@ function mfa_consume_recovery_code(int $userId, string $code): bool
     }
 }
 
-/**
- * Record the TOTP step atomically using MongoDB $set with condition.
- */
 function mfa_consume_totp_step(int $userId, int $step): bool
 {
     try {
@@ -307,10 +263,6 @@ function mfa_consume_totp_step(int $userId, int $step): bool
     }
 }
 
-// ---------------------------------------------------------------------------
-// MFA challenge token
-// ---------------------------------------------------------------------------
-
 function mfa_issue_challenge_token(int $userId, int $tokenVersion): string
 {
     $issuedAt = time();
@@ -326,9 +278,6 @@ function mfa_issue_challenge_token(int $userId, int $tokenVersion): string
     ], JWT_SECRET, JWT_ALGO);
 }
 
-/**
- * Decode a challenge token and reject anything that has already been spent.
- */
 function mfa_decode_challenge_token(string $token): ?object
 {
     try {

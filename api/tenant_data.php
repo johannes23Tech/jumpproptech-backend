@@ -1,140 +1,170 @@
 <?php
-require_once '../config/db.php';
-require_once '../config/security.php';
-require_once '../config/tenant_profile.php';
-require_once '../config/leases.php';
-require_once '../config/rent.php';
-require_once '../middleware/check_role.php';
+require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../config/security.php';
+require_once __DIR__ . '/../config/tenant_profile.php';
+require_once __DIR__ . '/../config/leases.php';
+require_once __DIR__ . '/../config/rent.php';
+require_once __DIR__ . '/../middleware/check_role.php';
 
 $user = authenticate();
 $method = $_SERVER['REQUEST_METHOD'];
 
+// This endpoint serves the tenant portal only. Without this gate a staff
+// request would lazily provision a tenant row for itself.
+if ($user->role !== 'tenant') {
+    security_json_response(403, ["message" => "Unauthorized. Tenant access required."]);
+}
+
 if ($method === 'GET') {
     // Provision a profile row for a tenant who registered before being linked
-    // to a unit, then read it with LEFT JOINs so an unassigned tenant still
-    // gets a usable payload (unit/property/rent simply come back as null/0).
-    $profile = tenant_profile_ensure($conn, (int) $user->user_id);
+    // to a unit, then join the unit/building/property details (an unassigned
+    // tenant still gets a usable payload with null/0 values).
+    $profile = tenant_profile_ensure((int) $user->user_id);
     if ($profile === null) {
         error_log('Tenant data row could not be provisioned for user ' . $user->user_id);
         security_json_response(404, ["message" => "Tenant profile not found."]);
     }
 
-    $query = "SELECT t.*, u.unit_number, u.size_dimensions, u.included_items,
-                     u.prepaid_meter_number, u.monthly_rent AS unit_rent,
-                     b.name AS building_name,
-                     p.name as property_name, p.address as property_address
-              FROM tenants t 
-              LEFT JOIN units u ON t.unit_id = u.id 
-              LEFT JOIN buildings b ON u.building_id = b.id
-              LEFT JOIN properties p ON u.property_id = p.id 
-              WHERE t.user_id = :user_id LIMIT 1";
-    $stmt = $conn->prepare($query);
-    $stmt->bindParam(':user_id', $user->user_id);
-    $stmt->execute();
-    $tenant = $stmt->fetch(PDO::FETCH_ASSOC);
+    $tenantsCol = getCollection('tenants');
+    $unitsCol = getCollection('units');
+    $buildingsCol = getCollection('buildings');
+    $propertiesCol = getCollection('properties');
+    $rentCol = getCollection('rent_records');
+    $paymentsCol = getCollection('rent_payments');
+    $receiptsCol = getCollection('receipts');
+    $maintCol = getCollection('maintenance');
+    $inspectionsCol = getCollection('inspections');
+    $photosCol = getCollection('inspection_photos');
 
-    if (!$tenant) {
+    $tenant = tenant_profile_fetch((int) $user->user_id);
+    if ($tenant === null) {
         security_json_response(404, ["message" => "Tenant profile not found."]);
     }
+    $tenantId = (int) $tenant['legacy_id'];
 
-    // Fetch Rent Records WITH Tenant and Property details for the receipt
-    $rentQuery = "SELECT r.*, t.name as tenant_name, t.email as tenant_email, u.unit_number, p.name as property_name 
-                  FROM rent_records r 
-                  JOIN tenants t ON r.tenant_id = t.id 
-                  JOIN units u ON r.unit_id = u.id 
-                  JOIN properties p ON u.property_id = p.id
-                  WHERE r.tenant_id = :tenant_id ORDER BY r.id DESC";
-    $rentStmt = $conn->prepare($rentQuery);
-    $rentStmt->bindParam(':tenant_id', $tenant['id']);
-    $rentStmt->execute();
-    $rent = $rentStmt->fetchAll(PDO::FETCH_ASSOC);
+    $unit = !empty($tenant['unit_id']) ? $unitsCol->findOne(['legacy_id' => (int) $tenant['unit_id']]) : null;
+    $building = $unit && !empty($unit['building_id']) ? $buildingsCol->findOne(['legacy_id' => (int) $unit['building_id']]) : null;
+    $property = $unit && !empty($unit['property_id']) ? $propertiesCol->findOne(['legacy_id' => (int) $unit['property_id']]) : null;
 
-    // Attach the tenant-visible payment state and proof metadata. Staff ids and
-    // internal verification notes are never exposed.
-    $paymentStmt = $conn->prepare(
-        "SELECT id, method, status, proof_url, reference, submitted_at, rejection_reason
-         FROM rent_payments
-         WHERE rent_record_id = :rent_id
-         ORDER BY id DESC LIMIT 5"
-    );
-    foreach ($rent as &$rentRow) {
-        $rentRow['effective_status'] = rent_effective_status($rentRow);
-        $paymentStmt->execute([':rent_id' => (int) $rentRow['id']]);
-        $rentRow['payments'] = $paymentStmt->fetchAll(PDO::FETCH_ASSOC);
+    $tenant['unit_number'] = $unit['unit_number'] ?? null;
+    $tenant['size_dimensions'] = $unit['size_dimensions'] ?? null;
+    $tenant['included_items'] = $unit['included_items'] ?? null;
+    $tenant['prepaid_meter_number'] = $unit['prepaid_meter_number'] ?? null;
+    $tenant['unit_rent'] = $unit['monthly_rent'] ?? null;
+    $tenant['building_name'] = $building['name'] ?? null;
+    $tenant['property_name'] = $property['name'] ?? null;
+    $tenant['property_address'] = $property['address'] ?? null;
+    $tenant['id'] = $tenantId;
+
+    // Rent records with the tenant and property details needed for receipts.
+    $rent = [];
+    foreach ($rentCol->find(['tenant_id' => $tenantId], ['sort' => ['legacy_id' => -1]]) as $row) {
+        $row = docToArray($row);
+        $row['tenant_name'] = $tenant['name'] ?? null;
+        $row['tenant_email'] = $tenant['email'] ?? null;
+        $row['unit_number'] = $tenant['unit_number'];
+        $row['property_name'] = $tenant['property_name'];
+        $row['effective_status'] = rent_effective_status($row);
+
+        // Attach the tenant-visible payment state and proof metadata. Staff
+        // ids and internal verification notes are never exposed.
+        $payments = [];
+        foreach ($paymentsCol->find(
+            ['rent_record_id' => (int) $row['legacy_id']],
+            ['sort' => ['legacy_id' => -1], 'limit' => 5]
+        ) as $p) {
+            $p = docToArray($p);
+            $payments[] = [
+                'id' => (int) ($p['legacy_id'] ?? 0),
+                'method' => $p['method'] ?? null,
+                'status' => $p['status'] ?? null,
+                'proof_url' => $p['proof_url'] ?? null,
+                'reference' => $p['reference'] ?? null,
+                'submitted_at' => $p['submitted_at'] ?? null,
+                'rejection_reason' => $p['rejection_reason'] ?? null,
+            ];
+        }
+        $row['payments'] = $payments;
+        $rent[] = $row;
     }
-    unset($rentRow);
 
     // Issued receipts for the tenant (voided receipts stay visible for audit).
-    $receiptStmt = $conn->prepare(
-        "SELECT rc.id, rc.receipt_number, rc.amount, rc.method, rc.status, rc.issued_at,
-                rc.voided_at, rc.void_reason, r.month_for
-         FROM receipts rc
-         JOIN rent_records r ON rc.rent_record_id = r.id
-         WHERE rc.tenant_id = :tenant_id
-         ORDER BY rc.id DESC LIMIT 100"
-    );
-    $receiptStmt->execute([':tenant_id' => $tenant['id']]);
-    $receipts = $receiptStmt->fetchAll(PDO::FETCH_ASSOC);
+    $receipts = [];
+    foreach ($receiptsCol->find(['tenant_id' => $tenantId], ['sort' => ['legacy_id' => -1], 'limit' => 100]) as $rc) {
+        $rc = docToArray($rc);
+        $rentRecord = !empty($rc['rent_record_id']) ? $rentCol->findOne(['legacy_id' => (int) $rc['rent_record_id']]) : null;
+        $receipts[] = [
+            'id' => (int) ($rc['legacy_id'] ?? 0),
+            'receipt_number' => $rc['receipt_number'] ?? null,
+            'amount' => $rc['amount'] ?? 0,
+            'method' => $rc['method'] ?? null,
+            'status' => $rc['status'] ?? null,
+            'issued_at' => $rc['issued_at'] ?? null,
+            'voided_at' => $rc['voided_at'] ?? null,
+            'void_reason' => $rc['void_reason'] ?? null,
+            'month_for' => $rentRecord['month_for'] ?? null,
+        ];
+    }
 
-    $arrears = rent_arrears_for($conn, (int) $tenant['id']);
+    $arrears = rent_arrears_for(null, $tenantId);
 
-    // Fetch Maintenance
-    $maintQuery = "SELECT * FROM maintenance WHERE tenant_id = :tenant_id ORDER BY id DESC";
-    $maintStmt = $conn->prepare($maintQuery);
-    $maintStmt->bindParam(':tenant_id', $tenant['id']);
-    $maintStmt->execute();
-    $maintenance = $maintStmt->fetchAll(PDO::FETCH_ASSOC);
+    // Maintenance tickets.
+    $maintenance = [];
+    foreach ($maintCol->find(['tenant_id' => $tenantId], ['sort' => ['legacy_id' => -1]]) as $m) {
+        $maintenance[] = docToArray($m);
+    }
 
     // Current lease version. Only the tenant's own document and signatures are
     // exposed; internal notes and staff identifiers are not.
-    $lease = lease_current($conn, (int) $tenant['id']);
+    $lease = lease_current($tenantId);
     $leasePayload = null;
     if ($lease !== null) {
         $leasePayload = [
-            'id' => (int) $lease['id'],
-            'version' => (int) $lease['version'],
-            'status' => $lease['status'],
-            'title' => $lease['title'],
-            'document_url' => $lease['document_url'],
-            'start_date' => $lease['start_date'],
-            'end_date' => $lease['end_date'],
-            'monthly_rent' => $lease['monthly_rent'],
-            'deposit_required' => $lease['deposit_required'],
-            'activated_at' => $lease['activated_at'],
+            'id' => (int) ($lease['legacy_id'] ?? 0),
+            'version' => (int) ($lease['version'] ?? 1),
+            'status' => $lease['status'] ?? null,
+            'title' => $lease['title'] ?? null,
+            'document_url' => $lease['document_url'] ?? null,
+            'start_date' => normalize_bson($lease['start_date'] ?? null),
+            'end_date' => normalize_bson($lease['end_date'] ?? null),
+            'monthly_rent' => $lease['monthly_rent'] ?? null,
+            'deposit_required' => $lease['deposit_required'] ?? null,
+            'activated_at' => normalize_bson($lease['activated_at'] ?? null),
             'signatures' => array_map(
                 static fn (array $signature): array => [
-                    'party' => $signature['party'],
-                    'signer_name' => $signature['signer_name'],
-                    'method' => $signature['method'],
-                    'signed_at' => $signature['signed_at'],
+                    'party' => $signature['party'] ?? null,
+                    'signer_name' => $signature['signer_name'] ?? null,
+                    'method' => $signature['method'] ?? null,
+                    'signed_at' => normalize_bson($signature['signed_at'] ?? null),
                 ],
-                lease_signatures($conn, (int) $lease['id'])
+                lease_signatures((int) ($lease['legacy_id'] ?? 0))
             ),
         ];
     }
 
     // Deposit position and append-only ledger.
-    $deposit = deposit_summary($conn, (int) $tenant['id']);
-    $deposit['transactions'] = deposit_transactions($conn, (int) $tenant['id']);
+    $deposit = deposit_summary($tenantId);
+    $deposit['transactions'] = deposit_transactions($tenantId);
 
     // The tenant's own inspections and photos.
-    $inspectionStmt = $conn->prepare(
-        'SELECT id, tenant_id, type, status, inspected_at, notes, completed_at, created_at
-         FROM inspections WHERE tenant_id = :tenant_id ORDER BY id DESC'
-    );
-    $inspectionStmt->execute([':tenant_id' => $tenant['id']]);
-    $inspections = $inspectionStmt->fetchAll(PDO::FETCH_ASSOC);
-    foreach ($inspections as &$inspection) {
-        $photoStmt = $conn->prepare(
-            'SELECT id, file_url AS url, caption, created_at
-             FROM inspection_photos WHERE inspection_id = :id ORDER BY id ASC'
-        );
-        $photoStmt->execute([':id' => $inspection['id']]);
-        $inspection['photos'] = $photoStmt->fetchAll(PDO::FETCH_ASSOC);
+    $inspections = [];
+    foreach ($inspectionsCol->find(['tenant_id' => $tenantId], ['sort' => ['legacy_id' => -1]]) as $inspection) {
+        $inspection = docToArray($inspection);
+        $photos = [];
+        foreach ($photosCol->find(['inspection_id' => (int) ($inspection['legacy_id'] ?? 0)], ['sort' => ['legacy_id' => 1]]) as $photo) {
+            $photo = docToArray($photo);
+            $photos[] = [
+                'id' => (int) ($photo['legacy_id'] ?? 0),
+                'url' => $photo['file_url'] ?? null,
+                'caption' => $photo['caption'] ?? null,
+                'created_at' => normalize_bson($photo['created_at'] ?? null),
+            ];
+        }
+        $inspection['photos'] = $photos;
+        $inspections[] = $inspection;
     }
-    unset($inspection);
 
-    echo json_encode([
+    json_out([
         "tenant" => $tenant,
         "rent" => $rent,
         "maintenance" => $maintenance,

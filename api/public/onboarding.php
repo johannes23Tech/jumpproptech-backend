@@ -12,10 +12,10 @@
 //   * the response never exposes tenant records, staff data or company finance
 //   * rate-limited per client IP; no employment or income fields are accepted
 
-require_once '../../config/db.php';
-require_once '../../config/security.php';
-require_once '../../config/audit.php';
-require_once '../../config/onboarding.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/audit.php';
+require_once __DIR__ . '/../../config/onboarding.php';
 
 $method = $_SERVER['REQUEST_METHOD'];
 $ip = security_client_ip();
@@ -24,14 +24,14 @@ $ip = security_client_ip();
 // GET: resolve a QR token to the unit context. Never consumes the token.
 // ---------------------------------------------------------------------------
 if ($method === 'GET') {
-    $retry = security_rate_limit_retry($conn, 'onboard_lookup', $ip);
+    $retry = security_rate_limit_retry('onboard_lookup', $ip);
     if ($retry > 0) {
         security_json_response(429, ['message' => 'Please wait before trying again.'], ['Retry-After' => (string) $retry]);
     }
-    security_rate_limit_hit($conn, 'onboard_lookup', $ip, 120, 3600, 900);
+    security_rate_limit_hit('onboard_lookup', $ip, 120, 3600, 900);
 
     $token = isset($_GET['token']) && is_string($_GET['token']) ? trim($_GET['token']) : '';
-    $unit = onboarding_find_active_token($conn, $token);
+    $unit = onboarding_find_active_token(null, $token);
 
     if ($unit === null) {
         security_json_response(404, [
@@ -39,7 +39,7 @@ if ($method === 'GET') {
         ]);
     }
 
-    echo json_encode([
+    json_out([
         'valid' => true,
         'property_name' => $unit['property_name'],
         'building_name' => $unit['building_name'] ?? null,
@@ -54,11 +54,11 @@ if ($method === 'GET') {
 // POST: submit a first-time application.
 // ---------------------------------------------------------------------------
 if ($method === 'POST') {
-    $retry = security_rate_limit_retry($conn, 'onboard_apply', $ip);
+    $retry = security_rate_limit_retry('onboard_apply', $ip);
     if ($retry > 0) {
         security_json_response(429, ['message' => 'Too many applications from this connection. Please try again later.'], ['Retry-After' => (string) $retry]);
     }
-    if (security_rate_limit_hit($conn, 'onboard_apply', $ip, 10, 3600, 1800) > 0) {
+    if (security_rate_limit_hit('onboard_apply', $ip, 10, 3600, 1800) > 0) {
         security_json_response(429, ['message' => 'Too many applications from this connection. Please try again later.']);
     }
 
@@ -68,7 +68,7 @@ if ($method === 'POST') {
     }
 
     $token = isset($data->token) && is_string($data->token) ? trim($data->token) : '';
-    $unit = onboarding_find_active_token($conn, $token);
+    $unit = onboarding_find_active_token(null, $token);
     if ($unit === null) {
         security_json_response(404, [
             'message' => 'This onboarding link is invalid, expired or already used. Please ask the office for a new QR code.',
@@ -99,10 +99,10 @@ if ($method === 'POST') {
     }
 
     // An existing account must sign in instead of creating a second account.
-    $emailCheck = $conn->prepare('SELECT id FROM users WHERE email = :email LIMIT 1');
-    $emailCheck->execute([':email' => $email]);
-    if ($emailCheck->fetchColumn() !== false) {
-        audit_log($conn, null, 'application.submitted', [
+    $usersCol = getCollection('users');
+    $existingUser = $usersCol->findOne(['email' => $email]);
+    if ($existingUser !== null) {
+        audit_log(null, 'application.submitted', [
             'actor_email' => $email,
             'outcome' => 'failure',
             'meta' => ['reason' => 'email_already_registered', 'unit_id' => (int) $unit['unit_id']],
@@ -113,72 +113,59 @@ if ($method === 'POST') {
     }
 
     // One open application per person per unit.
-    $openCheck = $conn->prepare(
-        "SELECT id FROM tenant_applications
-         WHERE unit_id = :unit_id AND email = :email AND status IN ('submitted', 'reviewing')
-         LIMIT 1"
-    );
-    $openCheck->execute([':unit_id' => $unit['unit_id'], ':email' => $email]);
-    if ($openCheck->fetchColumn() !== false) {
+    $applicationsCol = getCollection('tenant_applications');
+    $openApplication = $applicationsCol->findOne([
+        'unit_id' => (int) $unit['unit_id'],
+        'email' => $email,
+        'status' => ['$in' => ['submitted', 'reviewing']],
+    ]);
+    if ($openApplication !== null) {
         security_json_response(409, ['message' => 'You already have an application in progress for this unit.']);
     }
 
     $documents = onboarding_clean_documents($data->documents ?? []);
 
     try {
-        $conn->beginTransaction();
-
-        $insert = $conn->prepare(
-            "INSERT INTO tenant_applications
-                (unit_id, token_id, full_name, email, phone, password_hash, id_number,
-                 emergency_contact_name, emergency_contact_phone, occupants, notes)
-             VALUES
-                (:unit_id, :token_id, :full_name, :email, :phone, :password_hash, :id_number,
-                 :emergency_name, :emergency_phone, :occupants, :notes)"
-        );
-        $insert->execute([
-            ':unit_id' => $unit['unit_id'],
-            ':token_id' => $unit['token_id'],
-            ':full_name' => $fullName,
-            ':email' => $email,
-            ':phone' => $phone,
-            ':password_hash' => security_hash_password($password),
-            ':id_number' => $idNumber !== '' ? $idNumber : null,
-            ':emergency_name' => $emergencyName !== '' ? $emergencyName : null,
-            ':emergency_phone' => $emergencyPhone !== '' ? $emergencyPhone : null,
-            ':occupants' => $occupants,
-            ':notes' => $notes !== '' ? $notes : null,
+        $insert = db_insert('tenant_applications', [
+            'unit_id' => (int) $unit['unit_id'],
+            'token_id' => (int) $unit['token_id'],
+            'full_name' => $fullName,
+            'email' => $email,
+            'phone' => $phone,
+            'password_hash' => security_hash_password($password),
+            'id_number' => $idNumber !== '' ? $idNumber : null,
+            'emergency_contact_name' => $emergencyName !== '' ? $emergencyName : null,
+            'emergency_contact_phone' => $emergencyPhone !== '' ? $emergencyPhone : null,
+            'occupants' => $occupants,
+            'notes' => $notes !== '' ? $notes : null,
+            'status' => 'submitted',
         ]);
-        $applicationId = (int) $conn->lastInsertId();
+        $applicationId = (int) $insert['id'];
 
         if ($documents !== []) {
-            $docStmt = $conn->prepare(
-                'INSERT INTO application_documents (application_id, document_type, file_url)
-                 VALUES (:application_id, :type, :url)'
-            );
+            $documentsCol = getCollection('application_documents');
+            $now = new DateTime();
             foreach ($documents as $document) {
-                $docStmt->execute([
-                    ':application_id' => $applicationId,
-                    ':type' => $document['type'],
-                    ':url' => $document['url'],
+                $documentsCol->insertOne([
+                    'application_id' => $applicationId,
+                    'document_type' => $document['type'],
+                    'file_url' => $document['url'],
+                    'created_at' => $now,
                 ]);
             }
         }
 
         // The QR link is first-time only: consume it with the application.
-        $conn->prepare('UPDATE onboarding_tokens SET used_at = NOW() WHERE id = :id')
-            ->execute([':id' => $unit['token_id']]);
-
-        $conn->commit();
+        getCollection('onboarding_tokens')->updateOne(
+            ['legacy_id' => (int) $unit['token_id']],
+            ['$set' => ['used_at' => new DateTime()]]
+        );
     } catch (Throwable $e) {
-        if ($conn->inTransaction()) {
-            $conn->rollBack();
-        }
         error_log('Application submission failed: ' . $e->getMessage());
         security_json_response(500, ['message' => 'Your application could not be submitted. Please try again.']);
     }
 
-    audit_log($conn, null, 'application.submitted', [
+    audit_log(null, 'application.submitted', [
         'actor_email' => $email,
         'entity_type' => 'tenant_application',
         'entity_id' => $applicationId,

@@ -11,12 +11,12 @@
 // from lease_contract_templates; issuance is blocked while that row is pending
 // legal approval. api/generate_lease.php remains retired (410).
 
-require_once '../config/db.php';
-require_once '../config/security.php';
-require_once '../config/audit.php';
-require_once '../config/permissions.php';
-require_once '../config/contracts.php';
-require_once '../middleware/check_role.php';
+require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../config/security.php';
+require_once __DIR__ . '/../config/audit.php';
+require_once __DIR__ . '/../config/permissions.php';
+require_once __DIR__ . '/../config/contracts.php';
+require_once __DIR__ . '/../middleware/check_role.php';
 
 use MongoDB\BSON\ObjectId;
 
@@ -48,7 +48,7 @@ if ($method === 'GET') {
     // Stats must be checked before the generic list branch.
     $view = isset($_GET['view']) && is_string($_GET['view'])
         ? strtolower(trim($_GET['view'])) : '';
-    $detailId = strToObjectId($_GET['id'] ?? null);
+    $detailId = to_legacy_id($_GET['id'] ?? null);
 
     // -----------------------------------------------------------------------
     // GET /api/contracts/stats
@@ -107,7 +107,7 @@ if ($method === 'GET') {
     // -----------------------------------------------------------------------
     if ($detailId) {
         try {
-            $contract = $contractsCol->findOne(['_id' => $detailId]);
+            $contract = $contractsCol->findOne(['legacy_id' => $detailId]);
             if (!$contract) {
                 security_json_response(404, ['message' => 'Contract not found.']);
             }
@@ -175,7 +175,7 @@ if ($method === 'GET') {
 
             // Unit info
             if (isset($contract['unit_id'])) {
-                $unitDoc = $unitsCol->findOne(['_id' => $contract['unit_id']]);
+                $unitDoc = $unitsCol->findOne(['legacy_id' => (int) $contract['unit_id']]);
                 if ($unitDoc) {
                     $unitDoc = docToArray($unitDoc);
                     $detail['unit'] = ['unit_number' => $unitDoc['unit_number'] ?? null];
@@ -190,7 +190,7 @@ if ($method === 'GET') {
     }
 
     // -----------------------------------------------------------------------
-    // GET /api/contracts — filtered summary list
+    // GET /api/contracts â€” filtered summary list
     // -----------------------------------------------------------------------
     $filter = [];
 
@@ -208,15 +208,15 @@ if ($method === 'GET') {
     }
 
     if (isset($_GET['tenant_id'])) {
-        $tid = strToObjectId($_GET['tenant_id'] ?? '');
+        $tid = to_legacy_id($_GET['tenant_id'] ?? null);
         if ($tid) $filter['tenant_id'] = $tid;
     }
     if (isset($_GET['property_id'])) {
-        $pid = strToObjectId($_GET['property_id'] ?? '');
+        $pid = to_legacy_id($_GET['property_id'] ?? null);
         if ($pid) $filter['property_id'] = $pid;
     }
     if (isset($_GET['unit_id'])) {
-        $uid = strToObjectId($_GET['unit_id'] ?? '');
+        $uid = to_legacy_id($_GET['unit_id'] ?? null);
         if ($uid) $filter['unit_id'] = $uid;
     }
 
@@ -244,10 +244,11 @@ if ($method === 'GET') {
     $offset = ($offset === false || $offset < 0) ? 0 : $offset;
 
     try {
-        $cursor = $contractsCol->find($filter)
-            ->sort(['legacy_id' => -1])
-            ->skip($offset)
-            ->limit($limit);
+        $cursor = $contractsCol->find($filter, [
+            'sort' => ['legacy_id' => -1],
+            'skip' => $offset,
+            'limit' => $limit,
+        ]);
         $rows = [];
         foreach ($cursor as $row) {
             $rows[] = docToArray($row);
@@ -274,7 +275,7 @@ if ($method === 'GET') {
         ];
     }
 
-    echo json_encode($list);
+    json_out($list);
     exit();
 }
 
@@ -303,9 +304,9 @@ $actorId = (int) ($user->user_id ?? 0);
 /**
  * Read and validate the id used by every action except create.
  */
-function contract_request_id($value): ?ObjectId
+function contract_request_id($value): ?int
 {
-    $id = strToObjectId($value ?? '');
+    $id = to_legacy_id($value);
     if (!$id) {
         security_json_response(400, ['message' => 'A valid contract id is required.']);
     }
@@ -374,9 +375,9 @@ function contract_optional_fields(stdClass $data, ?string &$error): array
 // create
 // ---------------------------------------------------------------------------
 if ($action === 'create') {
-    $tenantId = strToObjectId($data->tenant_id ?? '');
-    $unitId = strToObjectId($data->unit_id ?? '');
-    $templateId = strToObjectId($data->template_id ?? null);
+    $tenantId = to_legacy_id($data->tenant_id ?? null);
+    $unitId = to_legacy_id($data->unit_id ?? null);
+    $templateId = to_legacy_id($data->template_id ?? null);
 
     if (!$tenantId || !$unitId) {
         security_json_response(400, ['message' => 'A valid tenant and unit are required.']);
@@ -386,12 +387,12 @@ if ($action === 'create') {
     $unitsCol = getCollection('units');
     $leaseContractsCol = getCollection('lease_contracts');
 
-    $tenantDoc = $tenantsCol->findOne(['_id' => $tenantId]);
+    $tenantDoc = $tenantsCol->findOne(['legacy_id' => $tenantId]);
     if (!$tenantDoc) {
         security_json_response(404, ['message' => 'Tenant not found.']);
     }
 
-    $unitDoc = $unitsCol->findOne(['_id' => $unitId]);
+    $unitDoc = $unitsCol->findOne(['legacy_id' => $unitId]);
     if (!$unitDoc) {
         security_json_response(404, ['message' => 'Unit not found.']);
     }
@@ -427,7 +428,7 @@ if ($action === 'create') {
         'tenant_id' => $tenantId,
         'unit_id' => $unitId,
         'template_id' => $templateId,
-        'previous_contract_id' => strToObjectId($data->previous_contract_id ?? null),
+        'previous_contract_id' => to_legacy_id($data->previous_contract_id ?? null),
         'version' => 1,
         'contract_type' => 'new_lease',
         'status' => 'draft',
@@ -447,27 +448,23 @@ if ($action === 'create') {
         'updated_at' => $now,
     ];
 
-    $result = $leaseContractsCol->insertOne($contractDoc);
-    $contractId = (string) $result->getInsertedId();
-    $leaseContractsCol->updateOne(
-        ['_id' => $result->getInsertedId()],
-        ['$set' => ['legacy_id' => (int) $result->getInsertedId()]]
-    );
+    $insert = db_insert('lease_contracts', $contractDoc);
+    $contractId = $insert['id'];
 
     audit_log($actorId, 'contract.created', [
         'entity_type' => 'contract',
-        'entity_id' => (string) $contractId,
-        'meta' => ['contract_reference' => $contractReference, 'tenant_id' => (string) $tenantId],
+        'entity_id' => $contractId,
+        'meta' => ['contract_reference' => $contractReference, 'tenant_id' => $tenantId],
     ]);
 
-    security_json_response(201, ["message" => "Contract created.", "id" => (int) $result->getInsertedId()]);
+    security_json_response(201, ["message" => "Contract created.", "id" => $contractId]);
     exit();
 }
 
 // Other actions (update, issue, etc.) require a contract id
 $contractId = contract_request_id($data->id ?? null);
 $contractsCol = getCollection('lease_contracts');
-$contract = $contractsCol->findOne(['_id' => $contractId]);
+$contract = $contractsCol->findOne(['legacy_id' => $contractId]);
 if (!$contract) {
     security_json_response(404, ['message' => 'Contract not found.']);
 }

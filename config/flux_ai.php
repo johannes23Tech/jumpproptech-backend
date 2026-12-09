@@ -75,12 +75,12 @@ function flux_ai_system_prompt(array $actor, array $context = []): string
  * Build role-aware context snippets from the database for the given question.
  * Best-effort and defensive: returns only authorized data.
  */
-function flux_ai_build_context(PDO $conn, array $actor, string $question): array
+function flux_ai_build_context($conn, array $actor, string $question): array
 {
     $ctx = ['generated_at' => date('c')];
     $q = mb_strtolower($question);
     $isStaff = permission_is_staff($actor);
-    $userId = (int) ($actor['id'] ?? ($actor['user_id'] ?? 0));
+    $userId = (int) ($actor['legacy_id'] ?? ($actor['id'] ?? ($actor['user_id'] ?? 0)));
     $role = permission_role_for_user($actor);
 
     $wants = function (array $keywords) use ($q): bool {
@@ -104,55 +104,86 @@ function flux_ai_build_context(PDO $conn, array $actor, string $question): array
         $wantTenant = !$isStaff || permission_can($actor, 'tenants.view');
     }
 
+    /** Normalise a stored date to a Y-m-d string (or null). */
+    $dateStr = static function ($value): ?string {
+        if ($value === null) return null;
+        if ($value instanceof DateTimeInterface) return $value->format('Y-m-d');
+        $text = (string) normalize_bson($value);
+        return $text === '' ? null : substr($text, 0, 10);
+    };
+    $project = static function (array $row, array $fields): array {
+        $out = [];
+        foreach ($fields as $field) {
+            if (array_key_exists($field, $row)) {
+                $out[$field] = normalize_bson($row[$field]);
+            }
+        }
+        if (isset($row['legacy_id'])) {
+            $out['id'] = (int) $row['legacy_id'];
+        }
+        return $out;
+    };
+
     try {
+        $tenantsCol = getCollection('tenants');
+        $unitsCol = getCollection('units');
+        $propertiesCol = getCollection('properties');
+        $rentCol = getCollection('rent_records');
+        $leasesCol = getCollection('leases');
+        $maintenanceCol = getCollection('maintenance');
+        $expensesCol = getCollection('expenses');
+
         if (!$isStaff) {
             // Tenant: own data only.
-            $tStmt = $conn->prepare(
-                "SELECT t.id, t.name, t.email, t.phone, t.status, t.rent_due_day, t.unit_id,
-                        u.unit_number, u.rent_amount AS unit_rent, p.id AS property_id, p.name AS property_name
-                 FROM tenants t
-                 LEFT JOIN units u ON t.unit_id = u.id
-                 LEFT JOIN properties p ON u.property_id = p.id
-                 WHERE t.user_id = :uid
-                 ORDER BY t.id ASC LIMIT 5"
-            );
-            $tStmt->execute([':uid' => $userId]);
-            $tenants = $tStmt->fetchAll(PDO::FETCH_ASSOC);
+            $tenants = [];
+            foreach ($tenantsCol->find(['user_id' => (string) $userId], ['sort' => ['legacy_id' => 1], 'limit' => 5]) as $t) {
+                $t = docToArray($t);
+                $unit = !empty($t['unit_id']) ? $unitsCol->findOne(['legacy_id' => (int) $t['unit_id']]) : null;
+                $property = $unit && !empty($unit['property_id']) ? $propertiesCol->findOne(['legacy_id' => (int) $unit['property_id']]) : null;
+                $tenants[] = $project($t, ['name', 'email', 'phone', 'status', 'rent_due_day', 'unit_id']) + [
+                    'unit_number' => $unit['unit_number'] ?? null,
+                    'unit_rent' => $unit['monthly_rent'] ?? null,
+                    'property_id' => $unit ? (int) ($unit['property_id'] ?? 0) : null,
+                    'property_name' => $property['name'] ?? null,
+                ];
+            }
             $ctx['tenant_records'] = $tenants;
 
             $tenantIds = array_values(array_filter(array_map(fn($r) => (int) ($r['id'] ?? 0), $tenants)));
             if (!empty($tenantIds)) {
-                $in = implode(',', array_map('intval', $tenantIds));
-
                 if ($wantFinance) {
-                    $rent = $conn->query(
-                        "SELECT id, tenant_id, unit_id, amount, month_for, status, payment_method, paid_date
-                         FROM rent_records WHERE tenant_id IN ($in)
-                         ORDER BY month_for DESC, id DESC LIMIT 24"
-                    )->fetchAll(PDO::FETCH_ASSOC);
+                    $rent = [];
+                    $arrears = [];
+                    foreach ($rentCol->find(['tenant_id' => ['$in' => $tenantIds]], ['sort' => ['month_for' => -1, 'legacy_id' => -1], 'limit' => 24]) as $r) {
+                        $r = docToArray($r);
+                        $rent[] = $project($r, ['tenant_id', 'unit_id', 'amount', 'month_for', 'status', 'payment_method', 'paid_date']);
+                    }
+                    foreach ($tenantIds as $tid) {
+                        $total = 0.0;
+                        foreach ($rentCol->find(['tenant_id' => $tid, 'status' => ['$in' => ['Pending', 'Overdue', 'Submitted', 'PendingVerification', 'Rejected', 'Reversed']]]) as $r) {
+                            $total += (float) ($r['amount'] ?? 0);
+                        }
+                        $arrears[] = ['tenant_id' => $tid, 'total_due_estimate' => round($total, 2)];
+                    }
                     $ctx['rent_records'] = $rent;
-
-                    $arrears = $conn->query(
-                        "SELECT tenant_id,
-                                SUM(CASE WHEN status IN ('Pending','Overdue','Submitted','PendingVerification','Rejected','Reversed') OR (status NOT IN ('Paid') AND month_for < CURDATE()) THEN amount ELSE 0 END) AS total_due_estimate
-                         FROM rent_records WHERE tenant_id IN ($in) GROUP BY tenant_id"
-                    )->fetchAll(PDO::FETCH_ASSOC);
                     $ctx['arrears_summary'] = $arrears;
                 }
 
                 if ($wantTenant) {
-                    $leases = $conn->query(
-                        "SELECT id, tenant_id, unit_id, status, start_date, end_date, monthly_rent
-                         FROM leases WHERE tenant_id IN ($in) ORDER BY id DESC LIMIT 10"
-                    )->fetchAll(PDO::FETCH_ASSOC);
+                    $leases = [];
+                    foreach ($leasesCol->find(['tenant_id' => ['$in' => $tenantIds]], ['sort' => ['legacy_id' => -1], 'limit' => 10]) as $l) {
+                        $l = docToArray($l);
+                        $leases[] = $project($l, ['tenant_id', 'unit_id', 'status', 'start_date', 'end_date', 'monthly_rent']);
+                    }
                     $ctx['leases'] = $leases;
                 }
 
                 if ($wantMaintenance) {
-                    $maint = $conn->query(
-                        "SELECT id, tenant_id, unit_id, category, description, priority, severity, status, created_at, resolved_at
-                         FROM maintenance WHERE tenant_id IN ($in) ORDER BY id DESC LIMIT 20"
-                    )->fetchAll(PDO::FETCH_ASSOC);
+                    $maint = [];
+                    foreach ($maintenanceCol->find(['tenant_id' => ['$in' => $tenantIds]], ['sort' => ['legacy_id' => -1], 'limit' => 20]) as $m) {
+                        $m = docToArray($m);
+                        $maint[] = $project($m, ['tenant_id', 'unit_id', 'category', 'description', 'priority', 'severity', 'status', 'created_at', 'resolved_at']);
+                    }
                     $ctx['maintenance'] = $maint;
                 }
             }
@@ -162,122 +193,163 @@ function flux_ai_build_context(PDO $conn, array $actor, string $question): array
 
         // Staff: enforce permissions per domain.
         if ($wantProperty && permission_can($actor, 'properties.view')) {
-            $ctx['properties'] = $conn->query(
-                "SELECT id, name, address, city, property_type, status
-                 FROM properties ORDER BY id DESC LIMIT 50"
-            )->fetchAll(PDO::FETCH_ASSOC);
+            $properties = [];
+            foreach ($propertiesCol->find([], ['sort' => ['legacy_id' => -1], 'limit' => 50]) as $p) {
+                $properties[] = $project(docToArray($p), ['name', 'address', 'city', 'property_type', 'status']);
+            }
+            $ctx['properties'] = $properties;
 
             if (permission_can($actor, 'units.view')) {
-                $ctx['units_summary'] = $conn->query(
-                    "SELECT
-                        COUNT(*) AS total_units,
-                        SUM(CASE WHEN status = 'Occupied' THEN 1 ELSE 0 END) AS occupied,
-                        SUM(CASE WHEN status = 'Vacant' THEN 1 ELSE 0 END) AS vacant
-                     FROM units"
-                )->fetch(PDO::FETCH_ASSOC) ?: [];
+                $ctx['units_summary'] = [
+                    'total_units' => (int) $unitsCol->countDocuments(),
+                    'occupied' => (int) $unitsCol->countDocuments(['status' => 'Occupied']),
+                    'vacant' => (int) $unitsCol->countDocuments(['status' => 'Vacant']),
+                ];
 
-                $ctx['vacant_units'] = $conn->query(
-                    "SELECT u.id, u.unit_number, u.status, u.rent_amount, p.name AS property_name
-                     FROM units u JOIN properties p ON u.property_id = p.id
-                     WHERE u.status = 'Vacant'
-                     ORDER BY p.name ASC, u.unit_number ASC LIMIT 50"
-                )->fetchAll(PDO::FETCH_ASSOC);
+                $vacant = [];
+                foreach ($unitsCol->find(['status' => 'Vacant'], ['limit' => 50]) as $u) {
+                    $u = docToArray($u);
+                    $p = $propertiesCol->findOne(['legacy_id' => (int) ($u['property_id'] ?? 0)]);
+                    $vacant[] = $project($u, ['unit_number', 'status', 'monthly_rent']) + [
+                        'property_name' => $p['name'] ?? null,
+                    ];
+                }
+                usort($vacant, fn($a, $b) => [$a['property_name'], $a['unit_number']] <=> [$b['property_name'], $b['unit_number']]);
+                $ctx['vacant_units'] = $vacant;
             }
         }
 
         if ($wantTenant && permission_can($actor, 'tenants.view')) {
-            $ctx['tenants_summary'] = $conn->query(
-                "SELECT COUNT(*) AS total_tenants,
-                        SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_tenants,
-                        SUM(CASE WHEN status = 'notice' THEN 1 ELSE 0 END) AS notice_tenants
-                 FROM tenants"
-            )->fetch(PDO::FETCH_ASSOC) ?: [];
+            $ctx['tenants_summary'] = [
+                'total_tenants' => (int) $tenantsCol->countDocuments(),
+                'active_tenants' => (int) $tenantsCol->countDocuments(['status' => 'active']),
+                'notice_tenants' => (int) $tenantsCol->countDocuments(['status' => 'notice']),
+            ];
 
             if (permission_can($actor, 'leases.view')) {
-                $ctx['leases_expiring_soon'] = $conn->query(
-                    "SELECT l.id, l.tenant_id, t.name AS tenant_name, u.unit_number, p.name AS property_name,
-                            l.end_date, l.monthly_rent, l.status
-                     FROM leases l
-                     JOIN tenants t ON l.tenant_id = t.id
-                     JOIN units u ON l.unit_id = u.id
-                     JOIN properties p ON u.property_id = p.id
-                     WHERE l.status = 'active' AND l.end_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 60 DAY)
-                     ORDER BY l.end_date ASC LIMIT 50"
-                )->fetchAll(PDO::FETCH_ASSOC);
+                $expiring = [];
+                $today = new DateTimeImmutable('today');
+                $limitDate = $today->modify('+60 days');
+                foreach ($leasesCol->find(['status' => 'active']) as $l) {
+                    $l = docToArray($l);
+                    $end = $dateStr($l['end_date'] ?? null);
+                    if ($end === null) continue;
+                    $endDt = new DateTimeImmutable($end);
+                    if ($endDt < $today || $endDt > $limitDate) continue;
+
+                    $t = $tenantsCol->findOne(['legacy_id' => (int) ($l['tenant_id'] ?? 0)]);
+                    $u = $unitsCol->findOne(['legacy_id' => (int) ($l['unit_id'] ?? 0)]);
+                    $p = $u ? $propertiesCol->findOne(['legacy_id' => (int) ($u['property_id'] ?? 0)]) : null;
+                    $expiring[] = $project($l, ['tenant_id', 'end_date', 'monthly_rent', 'status']) + [
+                        'tenant_name' => $t['name'] ?? null,
+                        'unit_number' => $u['unit_number'] ?? null,
+                        'property_name' => $p['name'] ?? null,
+                    ];
+                }
+                usort($expiring, fn($a, $b) => strcmp((string) $a['end_date'], (string) $b['end_date']));
+                $ctx['leases_expiring_soon'] = array_slice($expiring, 0, 50);
             }
         }
 
         if ($wantFinance && permission_can($actor, 'payments.view')) {
-            $ctx['rent_collected_this_month'] = $conn->query(
-                "SELECT COALESCE(SUM(amount), 0) AS total_collected
-                 FROM rent_records
-                 WHERE status = 'Paid' AND DATE_FORMAT(COALESCE(paid_date, month_for), '%Y-%m') = DATE_FORMAT(CURDATE(), '%Y-%m')"
-            )->fetch(PDO::FETCH_ASSOC) ?: ['total_collected' => 0];
+            $thisMonth = date('Y-m');
+            $collected = 0.0;
+            foreach ($rentCol->find(['status' => 'Paid']) as $r) {
+                $when = $dateStr($r['paid_date'] ?? null) ?? substr((string) ($r['month_for'] ?? ''), 0, 7);
+                if (substr($when, 0, 7) === $thisMonth) {
+                    $collected += (float) ($r['amount'] ?? 0);
+                }
+            }
+            $ctx['rent_collected_this_month'] = ['total_collected' => round($collected, 2)];
 
-            $ctx['rent_outstanding'] = $conn->query(
-                "SELECT COALESCE(SUM(amount), 0) AS total_outstanding, COUNT(*) AS records
-                 FROM rent_records
-                 WHERE status IN ('Pending','Overdue','Submitted','PendingVerification','Rejected','Reversed')"
-            )->fetch(PDO::FETCH_ASSOC) ?: [];
+            $outstanding = 0.0;
+            $outstandingCount = 0;
+            foreach ($rentCol->find(['status' => ['$in' => ['Pending', 'Overdue', 'Submitted', 'PendingVerification', 'Rejected', 'Reversed']]]) as $r) {
+                $outstanding += (float) ($r['amount'] ?? 0);
+                $outstandingCount++;
+            }
+            $ctx['rent_outstanding'] = ['total_outstanding' => round($outstanding, 2), 'records' => $outstandingCount];
 
-            $ctx['recent_rent_records'] = $conn->query(
-                "SELECT r.id, r.tenant_id, t.name AS tenant_name, u.unit_number, p.name AS property_name,
-                        r.amount, r.month_for, r.status, r.payment_method, r.paid_date
-                 FROM rent_records r
-                 JOIN tenants t ON r.tenant_id = t.id
-                 JOIN units u ON r.unit_id = u.id
-                 JOIN properties p ON u.property_id = p.id
-                 ORDER BY r.month_for DESC, r.id DESC LIMIT 30"
-            )->fetchAll(PDO::FETCH_ASSOC);
+            $recent = [];
+            foreach ($rentCol->find([], ['sort' => ['month_for' => -1, 'legacy_id' => -1], 'limit' => 30]) as $r) {
+                $r = docToArray($r);
+                $t = $tenantsCol->findOne(['legacy_id' => (int) ($r['tenant_id'] ?? 0)]);
+                $u = $unitsCol->findOne(['legacy_id' => (int) ($r['unit_id'] ?? 0)]);
+                $p = $u ? $propertiesCol->findOne(['legacy_id' => (int) ($u['property_id'] ?? 0)]) : null;
+                $recent[] = $project($r, ['tenant_id', 'amount', 'month_for', 'status', 'payment_method', 'paid_date']) + [
+                    'tenant_name' => $t['name'] ?? null,
+                    'unit_number' => $u['unit_number'] ?? null,
+                    'property_name' => $p['name'] ?? null,
+                ];
+            }
+            $ctx['recent_rent_records'] = $recent;
 
-            $ctx['tenants_with_arrears_sample'] = $conn->query(
-                "SELECT t.id, t.name, u.unit_number, p.name AS property_name,
-                        COALESCE(SUM(r.amount),0) AS outstanding_amount,
-                        COUNT(r.id) AS outstanding_records
-                 FROM rent_records r
-                 JOIN tenants t ON r.tenant_id = t.id
-                 JOIN units u ON r.unit_id = u.id
-                 JOIN properties p ON u.property_id = p.id
-                 WHERE r.status IN ('Pending','Overdue','Submitted','PendingVerification','Rejected','Reversed')
-                 GROUP BY t.id, t.name, u.unit_number, p.name
-                 ORDER BY outstanding_amount DESC
-                 LIMIT 25"
-            )->fetchAll(PDO::FETCH_ASSOC);
+            $arrearsByTenant = [];
+            foreach ($rentCol->find(['status' => ['$in' => ['Pending', 'Overdue', 'Submitted', 'PendingVerification', 'Rejected', 'Reversed']]]) as $r) {
+                $tid = (int) ($r['tenant_id'] ?? 0);
+                if (!isset($arrearsByTenant[$tid])) {
+                    $arrearsByTenant[$tid] = ['tenant_id' => $tid, 'outstanding_amount' => 0.0, 'outstanding_records' => 0];
+                }
+                $arrearsByTenant[$tid]['outstanding_amount'] += (float) ($r['amount'] ?? 0);
+                $arrearsByTenant[$tid]['outstanding_records']++;
+            }
+            $sample = [];
+            foreach ($arrearsByTenant as $entry) {
+                $t = $tenantsCol->findOne(['legacy_id' => $entry['tenant_id']]);
+                $u = $t && !empty($t['unit_id']) ? $unitsCol->findOne(['legacy_id' => (int) $t['unit_id']]) : null;
+                $p = $u ? $propertiesCol->findOne(['legacy_id' => (int) ($u['property_id'] ?? 0)]) : null;
+                $entry['outstanding_amount'] = round($entry['outstanding_amount'], 2);
+                $entry['name'] = $t['name'] ?? null;
+                $entry['unit_number'] = $u['unit_number'] ?? null;
+                $entry['property_name'] = $p['name'] ?? null;
+                $sample[] = $entry;
+            }
+            usort($sample, fn($a, $b) => $b['outstanding_amount'] <=> $a['outstanding_amount']);
+            $ctx['tenants_with_arrears_sample'] = array_slice($sample, 0, 25);
         }
 
         if ($wantExpense && permission_can($actor, 'expenses.view')) {
-            $ctx['expenses_this_month'] = $conn->query(
-                "SELECT COALESCE(SUM(amount), 0) AS total_expenses
-                 FROM expenses
-                 WHERE DATE_FORMAT(expense_date, '%Y-%m') = DATE_FORMAT(CURDATE(), '%Y-%m')"
-            )->fetch(PDO::FETCH_ASSOC) ?: ['total_expenses' => 0];
-
-            $ctx['recent_expenses'] = $conn->query(
-                "SELECT id, property_id, category, amount, expense_date, status, description
-                 FROM expenses ORDER BY expense_date DESC, id DESC LIMIT 30"
-            )->fetchAll(PDO::FETCH_ASSOC);
+            $thisMonth = date('Y-m');
+            $total = 0.0;
+            $recent = [];
+            foreach ($expensesCol->find([], ['sort' => ['expense_date' => -1, 'legacy_id' => -1], 'limit' => 30]) as $x) {
+                $x = docToArray($x);
+                $when = $dateStr($x['expense_date'] ?? null);
+                if ($when !== null && substr($when, 0, 7) === $thisMonth) {
+                    $total += (float) ($x['amount'] ?? 0);
+                }
+                $recent[] = $project($x, ['property_id', 'category', 'amount', 'expense_date', 'status', 'description']);
+            }
+            $ctx['expenses_this_month'] = ['total_expenses' => round($total, 2)];
+            $ctx['recent_expenses'] = $recent;
         }
 
         if ($wantMaintenance && permission_can($actor, 'maintenance.view')) {
-            $ctx['maintenance_summary'] = $conn->query(
-                "SELECT
-                    COUNT(*) AS total,
-                    SUM(CASE WHEN status IN ('Open','Pending','In Progress') THEN 1 ELSE 0 END) AS unresolved,
-                    SUM(CASE WHEN priority = 'Urgent' OR severity = 'High' THEN 1 ELSE 0 END) AS urgent_or_high
-                 FROM maintenance"
-            )->fetch(PDO::FETCH_ASSOC) ?: [];
+            $unresolved = 0;
+            $urgent = 0;
+            $total = 0;
+            foreach ($maintenanceCol->find([]) as $m) {
+                $total++;
+                if (in_array((string) ($m['status'] ?? ''), ['Open', 'Pending', 'In Progress'], true)) $unresolved++;
+                if (($m['priority'] ?? '') === 'Urgent' || ($m['severity'] ?? '') === 'High') $urgent++;
+            }
+            $ctx['maintenance_summary'] = ['total' => $total, 'unresolved' => $unresolved, 'urgent_or_high' => $urgent];
 
-            $ctx['unresolved_maintenance'] = $conn->query(
-                "SELECT m.id, m.category, m.description, m.priority, m.severity, m.status, m.created_at,
-                        t.name AS tenant_name, u.unit_number, p.name AS property_name
-                 FROM maintenance m
-                 JOIN tenants t ON m.tenant_id = t.id
-                 JOIN units u ON m.unit_id = u.id
-                 JOIN properties p ON u.property_id = p.id
-                 WHERE m.status IN ('Open','Pending','In Progress')
-                 ORDER BY FIELD(m.priority,'Urgent','High','Routine'), m.id DESC
-                 LIMIT 30"
-            )->fetchAll(PDO::FETCH_ASSOC);
+            $rows = [];
+            foreach ($maintenanceCol->find(['status' => ['$in' => ['Open', 'Pending', 'In Progress']]], ['sort' => ['legacy_id' => -1], 'limit' => 30]) as $m) {
+                $m = docToArray($m);
+                $t = $tenantsCol->findOne(['legacy_id' => (int) ($m['tenant_id'] ?? 0)]);
+                $u = $unitsCol->findOne(['legacy_id' => (int) ($m['unit_id'] ?? 0)]);
+                $p = $u ? $propertiesCol->findOne(['legacy_id' => (int) ($u['property_id'] ?? 0)]) : null;
+                $rows[] = $project($m, ['category', 'description', 'priority', 'severity', 'status', 'created_at']) + [
+                    'tenant_name' => $t['name'] ?? null,
+                    'unit_number' => $u['unit_number'] ?? null,
+                    'property_name' => $p['name'] ?? null,
+                ];
+            }
+            $priorityRank = ['Urgent' => 0, 'High' => 1, 'Routine' => 2];
+            usort($rows, fn($a, $b) => ($priorityRank[$a['priority'] ?? 'Routine'] ?? 3) <=> ($priorityRank[$b['priority'] ?? 'Routine'] ?? 3));
+            $ctx['unresolved_maintenance'] = $rows;
         }
     } catch (Throwable $e) {
         error_log('FLUX context build failed: ' . $e->getMessage());

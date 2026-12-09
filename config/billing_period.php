@@ -16,8 +16,8 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/config.php';
 
-use DateTimeZone;
-use DateTimeImmutable;
+// The file lives in the global namespace, so DateTimeZone/DateTimeImmutable
+// resolve without `use` statements.
 
 // ---------------------------------------------------------------------------
 // Canonical configuration

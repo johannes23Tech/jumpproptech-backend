@@ -8,12 +8,12 @@
 // POST  { action: 'mark_read', id } mark a notification as read
 // POST  { action: 'mark_all_read' } mark all notifications as read
 
-require_once '../config/db.php';
-require_once '../config/security.php';
-require_once '../config/audit.php';
-require_once '../config/permissions.php';
-require_once '../config/mailer.php';
-require_once '../middleware/check_role.php';
+require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../config/security.php';
+require_once __DIR__ . '/../config/audit.php';
+require_once __DIR__ . '/../config/permissions.php';
+require_once __DIR__ . '/../config/mailer.php';
+require_once __DIR__ . '/../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -28,9 +28,9 @@ $notificationsCollection = getCollection('notifications');
 // ---------------------------------------------------------------------------
 // Helper: create a notification record + send via configured channel
 // ---------------------------------------------------------------------------
-function createNotification(\MongoDB\Database $conn, array $data): string
+function createNotification(array $data): int
 {
-    $stmt = $conn->selectCollection('notifications')->insertOne([
+    $insert = db_insert('notifications', [
         'user_id' => $data['user_id'] ?? null,
         'email' => $data['email'] ?? null,
         'phone' => $data['phone'] ?? null,
@@ -39,9 +39,8 @@ function createNotification(\MongoDB\Database $conn, array $data): string
         'message' => $data['message'],
         'channel' => $data['channel'] ?? 'in_app',
         'status' => 'pending',
-        'created_at' => new DateTime()
     ]);
-    $id = (string) $stmt->getInsertedId();
+    $id = (int) $insert['id'];
 
     // Attempt delivery based on channel
     $delivered = false;
@@ -65,8 +64,8 @@ function createNotification(\MongoDB\Database $conn, array $data): string
     $newStatus = $delivered ? 'sent' : 'failed';
     $sentAt = $delivered ? new DateTime() : null;
 
-    $conn->selectCollection('notifications')->updateOne(
-        ['_id' => $stmt->getInsertedId()],
+    getCollection('notifications')->updateOne(
+        ['_id' => $insert['_id']],
         ['$set' => ['status' => $newStatus, 'sent_at' => $sentAt]]
     );
 
@@ -100,7 +99,7 @@ if ($method === 'GET') {
         permission_require($actor, $permission);
     }
 
-    $userId = isset($user->user_id) ? new \MongoDB\BSON\ObjectId((string) $user->user_id) : null;
+    $userId = isset($user->user_id) ? (int) $user->user_id : null;
     $limit = filter_var($_GET['limit'] ?? 50, FILTER_VALIDATE_INT);
     if ($limit === false || $limit < 1 || $limit > 200) {
         $limit = 50;
@@ -127,7 +126,7 @@ if ($method === 'GET') {
         $notifications[] = $doc;
     }
 
-    echo json_encode($notifications);
+    json_out($notifications);
     exit();
 }
 
@@ -147,15 +146,15 @@ if ($method === 'POST') {
     if ($action === 'mark_read') {
         permission_require($actor, 'notifications.view');
 
-        $notificationId = strToObjectId($data->id ?? '');
-        if (!$notificationId) {
+        $notificationId = to_legacy_id($data->id ?? null);
+        if ($notificationId === null) {
             security_json_response(400, ['message' => 'A valid notification id is required.']);
         }
 
-        $userId = isset($user->user_id) ? new \MongoDB\BSON\ObjectId((string) $user->user_id) : null;
+        $userId = isset($user->user_id) ? (int) $user->user_id : null;
 
         $notificationsCollection->updateOne(
-            ['_id' => $notificationId, 'user_id' => $userId],
+            ['legacy_id' => $notificationId, 'user_id' => $userId],
             ['$set' => ['status' => 'sent', 'sent_at' => new DateTime()]]
         );
 
@@ -165,7 +164,7 @@ if ($method === 'POST') {
     if ($action === 'mark_all_read') {
         permission_require($actor, 'notifications.view');
 
-        $userId = isset($user->user_id) ? new \MongoDB\BSON\ObjectId((string) $user->user_id) : null;
+        $userId = isset($user->user_id) ? (int) $user->user_id : null;
 
         $filter = ['status' => ['$in' => ['pending', 'failed']]];
         if ($userId !== null) {
@@ -213,7 +212,7 @@ if ($method === 'POST') {
     }
 
     $userId = isset($data->user_id) && is_numeric($data->user_id)
-        ? new \MongoDB\BSON\ObjectId((string) $data->user_id)
+        ? (int) $data->user_id
         : null;
     $email = isset($data->email) && is_string($data->email)
         ? security_clean_text(trim($data->email), 150)
@@ -222,7 +221,7 @@ if ($method === 'POST') {
         ? security_clean_text(trim($data->phone), 20)
         : null;
 
-    $notificationId = createNotification($conn, [
+    $notificationId = createNotification([
         'user_id' => $userId,
         'email' => $email,
         'phone' => $phone,
@@ -232,7 +231,7 @@ if ($method === 'POST') {
         'channel' => $channel,
     ]);
 
-    audit_log($conn, (int) $user->user_id, 'notification.created', [
+    audit_log((int) $user->user_id, 'notification.created', [
         'entity_type' => 'notification',
         'entity_id' => $notificationId,
         'meta' => ['type' => $type, 'channel' => $channel],

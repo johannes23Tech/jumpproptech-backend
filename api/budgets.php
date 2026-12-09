@@ -1,9 +1,9 @@
 <?php
-require_once '../config/db.php';
-require_once '../config/security.php';
-require_once '../config/audit.php';
-require_once '../config/permissions.php';
-require_once '../middleware/check_role.php';
+require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../config/security.php';
+require_once __DIR__ . '/../config/audit.php';
+require_once __DIR__ . '/../config/permissions.php';
+require_once __DIR__ . '/../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -58,7 +58,7 @@ if ($method === 'GET') {
         $budgets[] = $budget;
     }
 
-    echo json_encode($budgets);
+    json_out($budgets);
     exit();
 }
 
@@ -84,7 +84,7 @@ if ($method === 'POST') {
             'entity_type' => 'budget',
             'entity_id' => (string) $id,
         ]);
-        echo json_encode(["message" => "Budget deleted."]);
+        json_out(["message" => "Budget deleted."]);
         exit();
     }
 

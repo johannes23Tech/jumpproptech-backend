@@ -3,11 +3,11 @@
 //
 // Super Admin Control Center: high-level system/security overview.
 
-require_once '../../config/db.php';
-require_once '../../config/security.php';
-require_once '../../config/permissions.php';
-require_once '../../config/sessions.php';
-require_once '../../middleware/check_role.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/permissions.php';
+require_once __DIR__ . '/../../config/sessions.php';
+require_once __DIR__ . '/../../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -17,80 +17,63 @@ if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
     security_json_response(405, ['message' => 'Method not allowed.']);
 }
 
+$usersCol = getCollection('users');
+
 $counts = [
-    'total_users' => 0,
-    'staff_users' => 0,
-    'tenant_users' => 0,
-    'active_users' => 0,
-    'inactive_users' => 0,
-    'mfa_enabled_users' => 0,
-    'properties' => 0,
-    'units' => 0,
+    'total_users' => (int) $usersCol->countDocuments(),
+    'staff_users' => (int) $usersCol->countDocuments(['role' => ['$ne' => 'tenant'], 'account_type' => ['$ne' => 'tenant']]),
+    'tenant_users' => (int) $usersCol->countDocuments(['$or' => [['role' => 'tenant'], ['account_type' => 'tenant']]]),
+    'active_users' => (int) $usersCol->countDocuments(['is_active' => 1]),
+    'inactive_users' => (int) $usersCol->countDocuments(['is_active' => 0]),
+    'mfa_enabled_users' => (int) $usersCol->countDocuments(['mfa_enabled' => 1]),
+    'properties' => (int) getCollection('properties')->countDocuments(),
+    'units' => (int) getCollection('units')->countDocuments(),
 ];
 
-try {
-    $counts['total_users'] = (int) $conn->query('SELECT COUNT(*) FROM users')->fetchColumn();
-    $counts['staff_users'] = (int) $conn->query("SELECT COUNT(*) FROM users WHERE role <> 'tenant' AND account_type <> 'tenant'")->fetchColumn();
-    $counts['tenant_users'] = (int) $conn->query("SELECT COUNT(*) FROM users WHERE role = 'tenant' OR account_type = 'tenant'")->fetchColumn();
-    $counts['active_users'] = (int) $conn->query('SELECT COUNT(*) FROM users WHERE is_active = 1')->fetchColumn();
-    $counts['inactive_users'] = (int) $conn->query('SELECT COUNT(*) FROM users WHERE is_active = 0')->fetchColumn();
-    $counts['mfa_enabled_users'] = (int) $conn->query('SELECT COUNT(*) FROM users WHERE mfa_enabled = 1')->fetchColumn();
-    $counts['properties'] = (int) $conn->query('SELECT COUNT(*) FROM properties')->fetchColumn();
-    $counts['units'] = (int) $conn->query('SELECT COUNT(*) FROM units')->fetchColumn();
-} catch (Throwable $e) {
-}
-
 $recentSecurity = [];
-try {
-    $stmt = $conn->prepare(
-        "SELECT id, actor_user_id, actor_email, action, entity_type, entity_id, outcome, ip, user_agent, meta, created_at
-         FROM audit_logs
-         WHERE action LIKE 'auth.%' OR action LIKE 'admin.%' OR action LIKE 'staff.%' OR outcome IN ('failure','denied')
-         ORDER BY id DESC
-         LIMIT 15"
-    );
-    $stmt->execute();
-    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-        $meta = $row['meta'];
-        if (is_string($meta) && $meta !== '') {
-            $d = json_decode($meta, true);
-            if (json_last_error() === JSON_ERROR_NONE) $meta = $d;
-        }
-        $recentSecurity[] = [
-            'id' => (int) $row['id'],
-            'actor_user_id' => isset($row['actor_user_id']) ? (int) $row['actor_user_id'] : null,
-            'actor_email' => $row['actor_email'],
-            'action' => $row['action'],
-            'outcome' => $row['outcome'],
-            'ip' => $row['ip'],
-            'created_at' => $row['created_at'],
-            'meta' => $meta,
-        ];
+$auditCol = getCollection('audit_logs');
+$cursor = $auditCol->find(
+    ['$or' => [
+        ['action' => ['$regex' => '^(auth|admin|staff)\.']],
+        ['outcome' => ['$in' => ['failure', 'denied']]],
+    ]],
+    ['sort' => ['_id' => -1], 'limit' => 15]
+);
+foreach ($cursor as $row) {
+    $row = docToArray($row);
+    $meta = $row['meta'] ?? null;
+    if (is_string($meta) && $meta !== '') {
+        $decoded = json_decode($meta, true);
+        if (json_last_error() === JSON_ERROR_NONE) $meta = $decoded;
     }
-} catch (Throwable $e) {
+    $recentSecurity[] = [
+        'id' => (int) ($row['legacy_id'] ?? 0) ?: (string) ($row['_id'] ?? ''),
+        'actor_user_id' => isset($row['actor_user_id']) ? (int) $row['actor_user_id'] : null,
+        'actor_email' => $row['actor_email'] ?? null,
+        'action' => $row['action'] ?? null,
+        'outcome' => $row['outcome'] ?? null,
+        'ip' => $row['ip'] ?? null,
+        'created_at' => normalize_bson($row['created_at'] ?? null),
+        'meta' => $meta,
+    ];
 }
 
 $authStats24h = ['success' => 0, 'failure' => 0, 'denied' => 0];
-try {
-    $stmt = $conn->query(
-        "SELECT outcome, COUNT(*) c FROM audit_logs
-         WHERE action LIKE 'auth.%' AND created_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR)
-         GROUP BY outcome"
-    );
-    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-        $k = (string) $row['outcome'];
-        if (isset($authStats24h[$k])) $authStats24h[$k] = (int) $row['c'];
-    }
-} catch (Throwable $e) {
+$since = new DateTime('-24 hours');
+foreach ($auditCol->aggregate([
+    ['$match' => ['action' => ['$regex' => '^auth\.'], 'created_at' => ['$gte' => $since]]],
+    ['$group' => ['_id' => '$outcome', 'c' => ['$sum' => 1]]],
+]) as $row) {
+    $k = (string) ($row['_id'] ?? '');
+    if (isset($authStats24h[$k])) $authStats24h[$k] = (int) $row['c'];
 }
 
 $activeSessions = null;
 try {
-    if (session_table($conn)) {
-        $activeSessions = (int) $conn->query(
-            "SELECT COUNT(*) FROM user_sessions WHERE revoked_at IS NULL AND expires_at > UTC_TIMESTAMP()"
-        )->fetchColumn();
-    }
+    $activeSessions = (int) getCollection('user_sessions')->countDocuments([
+        'revoked_at' => null,
+        'expires_at' => ['$gt' => new DateTime()],
+    ]);
 } catch (Throwable $e) {
 }
 

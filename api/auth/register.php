@@ -1,21 +1,9 @@
 <?php
-// api/auth/register.php — MongoDB native registration with compulsory phone + email verification
-//
-// POST /api/auth/register.php
-// Body: { full_name, email, password, phone_number, role? }
-//
-// Creates user with email_verified=false, phone_verified=false.
-// Sends email verification + SMS OTP.
-// Does NOT issue a JWT — user must verify email and phone first.
-
-declare(strict_types=1);
-
-require_once '../../config/db.php';
-require_once '../../config/security.php';
-require_once '../../config/mailer.php';
-require_once '../../config/sms.php';
-require_once '../../config/permissions.php';
-require_once '../../config/audit.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/permissions.php';
+require_once __DIR__ . '/../../config/audit.php';
+require_once __DIR__ . '/../../config/sms.php';
 
 $data = json_decode(file_get_contents("php://input"), true);
 
@@ -24,7 +12,7 @@ if (!is_array($data)
     || !isset($data['email']) || !is_string($data['email']) || trim($data['email']) === ''
     || !isset($data['password']) || !is_string($data['password'])
     || !isset($data['phone_number']) || !is_string($data['phone_number'])) {
-    security_json_response(400, ['message' => 'Full name, email, password, and phone number are required.']);
+    security_json_response(400, ["message" => "Full name, email, password, and phone number are required."]);
 }
 
 $fullName = security_clean_text(trim((string) $data['full_name']));
@@ -33,21 +21,19 @@ $password = (string) $data['password'];
 $phone = sms_normalize_phone((string) $data['phone_number']);
 
 if ($phone === null) {
-    security_json_response(400, ['message' => 'Invalid phone number. Use E.164 format (e.g. +27821234567).']);
+    security_json_response(400, ["message" => "Invalid phone number. Use E.164 format (e.g. +27821234567)."]);
 }
 
 if (!security_is_email($email)) {
-    security_json_response(400, ['message' => 'Please enter a valid email address.']);
+    security_json_response(400, ["message" => "Please enter a valid email address."]);
 }
 
 $passwordError = security_validate_password($password);
 if ($passwordError) {
-    security_json_response(400, ['message' => $passwordError]);
+    security_json_response(400, ["message" => $passwordError]);
 }
 
 $ip = security_client_ip();
-
-// Rate limit registration per IP
 $rateCol = getCollection('rate_limits');
 $now = new DateTime();
 
@@ -57,24 +43,21 @@ $ipLock = $rateCol->findOne([
     'locked_until' => ['$gt' => $now],
 ]);
 if ($ipLock) {
-    security_json_response(429, ['message' => 'Too many registration attempts. Please try again later.']);
+    security_json_response(429, ["message" => "Too many registration attempts. Please try again later."]);
 }
 
 $usersCol = getCollection('users');
 
-// Check if email exists
 if ($usersCol->findOne(['email' => $email])) {
-    security_json_response(409, ['message' => 'An account with this email already exists.']);
+    security_json_response(409, ["message" => "An account with this email already exists."]);
 }
 
-// Check if phone exists
 if ($usersCol->findOne(['phone_number' => $phone])) {
-    security_json_response(409, ['message' => 'An account with this phone number already exists.']);
+    security_json_response(409, ["message" => "An account with this phone number already exists."]);
 }
 
 $passwordHash = security_hash_password($password);
 
-// Generate verification tokens
 $emailVerifyToken = bin2hex(random_bytes(32));
 $emailVerifyExpires = (clone $now)->modify('+24 hours');
 
@@ -84,6 +67,7 @@ $phoneOtpHash = sms_hash_otp($phoneOtpCode);
 $phoneVerifyExpires = (clone $now)->modify('+10 minutes');
 
 $userDoc = [
+    'legacy_id' => null,
     'full_name' => $fullName,
     'email' => $email,
     'password_hash' => $passwordHash,
@@ -96,8 +80,6 @@ $userDoc = [
     'mfa_enabled' => 0,
     'sms_mfa_enabled' => 0,
     'permissions' => [],
-
-    // Verification state
     'email_verified' => false,
     'phone_verified' => false,
     'email_verify_token' => $emailVerifyToken,
@@ -108,28 +90,26 @@ $userDoc = [
     'sms_otp_hash' => null,
     'sms_otp_expires_at' => null,
     'sms_otp_attempts' => 0,
-
-    'created_at' => $now,
-    'updated_at' => $now,
+    'created_at' => new DateTime(),
+    'updated_at' => new DateTime(),
 ];
 
 $result = $usersCol->insertOne($userDoc);
 $userId = (string) $result->getInsertedId();
 
-// Record registration rate limit hit
 $rateCol->updateOne(
     ['bucket' => 'register_ip', 'identifier' => hash('sha256', 'register|ip|' . $ip)],
     ['$inc' => ['attempts' => 1], '$set' => ['window_start' => $now, 'locked_until' => null]],
     ['upsert' => true]
 );
 
-// Send email verification
-$frontendUrl = getenv('FRONTEND_URL') ?: 'http://localhost:5173';
+$frontendUrl = getenv('FRONTEND_URL') ?: 'https://jumpproptech-frontend.vercel.app';
 $verifyEmailUrl = $frontendUrl . '/verify-email?token=' . urlencode($emailVerifyToken);
 
 $emailSubject = 'Verify your email address - Jump PropTech';
 $userFullNameEscaped = htmlspecialchars($fullName);
 $verifyEmailUrlEscaped = htmlspecialchars($verifyEmailUrl);
+
 $emailBody = <<<HTML
 <!DOCTYPE html>
 <html>
@@ -154,7 +134,6 @@ HTML;
 
 $emailSent = sendEmail($email, $emailSubject, $emailBody);
 
-// Send SMS verification
 $smsResult = sms_send_otp($phone, $phoneOtpCode, 'registration');
 
 if (!$emailSent) {
@@ -165,21 +144,15 @@ if (!$smsResult['success']) {
     error_log("Registration SMS failed for {$phone}: {$smsResult['message']}");
 }
 
-// Record rate limit hit
-$sms_rate_limit_hit($phone, $ip);
+$sms_rate_limit_hit = sms_rate_limit_hit($phone, $ip);
 
-audit_log(
-    (int) $userId,
-    'auth.user_registered',
-    [
-        'entity_type' => 'user',
-        'entity_id' => (int) $userId,
-        'outcome' => 'success',
-        'meta' => ['email_verified' => false, 'phone_verified' => false],
-    ]
-);
+audit_log((int) $userId, 'auth.user_registered', [
+    'entity_type' => 'user',
+    'entity_id' => (int) $userId,
+    'outcome' => 'success',
+    'meta' => ['email_verified' => false, 'phone_verified' => false],
+]);
 
-// Do NOT issue JWT — user must verify email and phone first
 security_json_response(201, [
     'message' => 'Account created. Please verify your email and phone number before logging in.',
     'requires_email_verification' => true,

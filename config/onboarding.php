@@ -6,6 +6,7 @@
 // used to log in. Raw tokens are never stored: only the SHA-256 hash is kept.
 
 require_once __DIR__ . '/security.php';
+require_once __DIR__ . '/db.php';
 
 const ONBOARDING_TOKEN_DEFAULT_DAYS = 14;
 const ONBOARDING_TOKEN_MAX_DAYS = 90;
@@ -57,36 +58,46 @@ function onboarding_unit_url(string $token): string
  *
  * @return array<string,mixed>|null
  */
-function onboarding_find_active_token(PDO $conn, string $token): ?array
+function onboarding_find_active_token($conn, string $token): ?array
 {
     if ($token === '' || !preg_match('/^[a-f0-9]{64}$/i', $token)) {
         return null;
     }
 
-    $stmt = $conn->prepare(
-        "SELECT ot.id AS token_id, ot.unit_id, ot.expires_at,
-                u.unit_number, u.monthly_rent, u.archived_at AS unit_archived_at,
-                p.name AS property_name, p.address AS property_address,
-                b.name AS building_name
-         FROM onboarding_tokens ot
-         JOIN units u ON ot.unit_id = u.id
-         JOIN properties p ON u.property_id = p.id
-         LEFT JOIN buildings b ON u.building_id = b.id
-         WHERE ot.token_hash = :hash
-           AND ot.revoked_at IS NULL
-           AND ot.used_at IS NULL
-           AND ot.expires_at > NOW()
-         LIMIT 1"
-    );
-    $stmt->execute([':hash' => onboarding_token_hash($token)]);
+    $tokensCol = getCollection('onboarding_tokens');
+    $doc = $tokensCol->findOne([
+        'token_hash' => onboarding_token_hash($token),
+        'revoked_at' => null,
+        'used_at' => null,
+        'expires_at' => ['$gt' => new DateTime()],
+    ]);
 
-    $row = $stmt->fetch(PDO::FETCH_ASSOC);
+    if (!$doc) {
+        return null;
+    }
+    $doc = docToArray($doc);
 
-    if (!$row || !empty($row['unit_archived_at'])) {
+    $unit = getCollection('units')->findOne(['legacy_id' => (int) ($doc['unit_id'] ?? 0)]);
+    if (!$unit || !empty($unit['archived_at'])) {
         return null;
     }
 
-    return $row;
+    $property = getCollection('properties')->findOne(['legacy_id' => (int) ($unit['property_id'] ?? 0)]);
+    $building = !empty($unit['building_id'])
+        ? getCollection('buildings')->findOne(['legacy_id' => (int) $unit['building_id']])
+        : null;
+
+    return [
+        'token_id' => (int) ($doc['legacy_id'] ?? 0),
+        'unit_id' => (int) ($unit['legacy_id'] ?? 0),
+        'expires_at' => normalize_bson($doc['expires_at'] ?? null),
+        'unit_number' => $unit['unit_number'] ?? null,
+        'monthly_rent' => $unit['monthly_rent'] ?? null,
+        'unit_archived_at' => $unit['archived_at'] ?? null,
+        'property_name' => $property['name'] ?? null,
+        'property_address' => $property['address'] ?? null,
+        'building_name' => $building['name'] ?? null,
+    ];
 }
 
 /**

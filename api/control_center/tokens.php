@@ -5,11 +5,11 @@
 // GET  ?status=active|expired|used|revoked|all&unit_id=&limit=&offset=
 // POST { action: revoke, id }
 
-require_once '../../config/db.php';
-require_once '../../config/security.php';
-require_once '../../config/audit.php';
-require_once '../../config/permissions.php';
-require_once '../../middleware/check_role.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/audit.php';
+require_once __DIR__ . '/../../config/permissions.php';
+require_once __DIR__ . '/../../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -21,7 +21,9 @@ function cc_qr_status(array $row): string
 {
     if (!empty($row['revoked_at'])) return 'revoked';
     if (!empty($row['used_at'])) return 'used';
-    if (strtotime((string) $row['expires_at']) <= time()) return 'expired';
+    $expires = $row['expires_at'] ?? null;
+    $expiresTs = $expires instanceof DateTimeInterface ? $expires->getTimestamp() : strtotime((string) $expires);
+    if ($expiresTs !== false && $expiresTs <= time()) return 'expired';
     return 'active';
 }
 
@@ -36,34 +38,46 @@ if ($method === 'GET') {
     if ($limit > 300) $limit = 300;
     if ($offset === false || $offset < 0) $offset = 0;
 
-    $sql = "SELECT ot.id, ot.unit_id, ot.expires_at, ot.revoked_at, ot.used_at, ot.created_at, ot.created_by,
-                   u.unit_number, u.status AS unit_status,
-                   p.id AS property_id, p.name AS property_name,
-                   b.name AS building_name,
-                   cu.full_name AS created_by_name
-            FROM onboarding_tokens ot
-            JOIN units u ON ot.unit_id = u.id
-            JOIN properties p ON u.property_id = p.id
-            LEFT JOIN buildings b ON u.building_id = b.id
-            LEFT JOIN users cu ON ot.created_by = cu.id";
-    $params = [];
-    $conds = [];
-    if ($unitId !== false && $unitId !== null && $unitId > 0) {
-        $conds[] = 'ot.unit_id = :unit_id';
-        $params[':unit_id'] = $unitId;
-    }
-    if ($conds) $sql .= ' WHERE ' . implode(' AND ', $conds);
-    $sql .= ' ORDER BY ot.id DESC LIMIT 1000';
+    $tokensCol = getCollection('onboarding_tokens');
+    $unitsCol = getCollection('units');
+    $propertiesCol = getCollection('properties');
+    $buildingsCol = getCollection('buildings');
+    $usersCol = getCollection('users');
 
-    $stmt = $conn->prepare($sql);
-    $stmt->execute($params);
+    $filter = [];
+    if ($unitId !== false && $unitId !== null && $unitId > 0) {
+        $filter['unit_id'] = $unitId;
+    }
 
     $all = [];
-    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+    foreach ($tokensCol->find($filter, ['sort' => ['legacy_id' => -1], 'limit' => 1000]) as $row) {
+        $row = docToArray($row);
         $row['status'] = cc_qr_status($row);
-        if ($status === 'all' || $row['status'] === $status) {
-            $all[] = $row;
+        if ($status !== 'all' && $row['status'] !== $status) {
+            continue;
         }
+
+        $unit = $unitsCol->findOne(['legacy_id' => (int) ($row['unit_id'] ?? 0)]);
+        $property = $unit ? $propertiesCol->findOne(['legacy_id' => (int) ($unit['property_id'] ?? 0)]) : null;
+        $building = $unit && !empty($unit['building_id']) ? $buildingsCol->findOne(['legacy_id' => (int) $unit['building_id']]) : null;
+        $creator = !empty($row['created_by']) ? $usersCol->findOne(['legacy_id' => (int) $row['created_by']]) : null;
+
+        $all[] = [
+            'id' => (int) ($row['legacy_id'] ?? 0),
+            'unit_id' => (int) ($row['unit_id'] ?? 0),
+            'expires_at' => normalize_bson($row['expires_at'] ?? null),
+            'revoked_at' => normalize_bson($row['revoked_at'] ?? null),
+            'used_at' => normalize_bson($row['used_at'] ?? null),
+            'created_at' => normalize_bson($row['created_at'] ?? null),
+            'created_by' => isset($row['created_by']) ? (int) $row['created_by'] : null,
+            'unit_number' => $unit['unit_number'] ?? null,
+            'unit_status' => $unit['status'] ?? null,
+            'property_id' => $unit ? (int) ($unit['property_id'] ?? 0) : null,
+            'property_name' => $property['name'] ?? null,
+            'building_name' => $building['name'] ?? null,
+            'created_by_name' => $creator['full_name'] ?? null,
+            'status' => $row['status'],
+        ];
     }
 
     $total = count($all);
@@ -91,16 +105,15 @@ if ($method === 'POST') {
         security_json_response(400, ['message' => 'A valid token id is required.']);
     }
 
-    $stmt = $conn->prepare(
-        "UPDATE onboarding_tokens SET revoked_at = NOW()
-         WHERE id = :id AND revoked_at IS NULL AND used_at IS NULL"
+    $result = getCollection('onboarding_tokens')->updateOne(
+        ['legacy_id' => $tokenId, 'revoked_at' => null, 'used_at' => null],
+        ['$set' => ['revoked_at' => new DateTime()]]
     );
-    $stmt->execute([':id' => $tokenId]);
-    if ($stmt->rowCount() === 0) {
+    if ($result->getModifiedCount() === 0) {
         security_json_response(404, ['message' => 'This QR token is not active.']);
     }
 
-    audit_log($conn, (int) $user->user_id, 'admin.qr.token_revoked', [
+    audit_log((int) $user->user_id, 'admin.qr.token_revoked', [
         'entity_type' => 'onboarding_token',
         'entity_id' => $tokenId,
     ]);

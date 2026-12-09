@@ -1,12 +1,12 @@
 <?php
-require_once '../config/db.php';
-require_once '../config/security.php';
-require_once '../config/audit.php';
-require_once '../config/permissions.php';
-require_once '../config/rent.php';
-require_once '../config/leases.php';
-require_once '../middleware/check_role.php';
-require_once '../middleware/billing_period_guard.php';
+require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../config/security.php';
+require_once __DIR__ . '/../config/audit.php';
+require_once __DIR__ . '/../config/permissions.php';
+require_once __DIR__ . '/../config/rent.php';
+require_once __DIR__ . '/../config/leases.php';
+require_once __DIR__ . '/../middleware/check_role.php';
+require_once __DIR__ . '/../middleware/billing_period_guard.php';
 
 use MongoDB\BSON\ObjectId;
 
@@ -83,14 +83,11 @@ if ($method === 'GET') {
     // --- Arrears / aging view ---
     if ($view === 'arrears') {
         if (!$isStaff) {
-            $tenantsCol = getCollection('tenants');
-            $tenant = $tenantsCol->findOne(['user_id' => (string) $user->user_id]);
-            if (!$tenant) {
+            $ownTenantId = rent_tenant_id_for_user($user, $isStaff);
+            if ($ownTenantId === null) {
                 security_json_response(404, ['message' => 'Tenant not found.']);
             }
-            $tenant = docToArray($tenant);
-            $summary = deposit_summary((int) $tenant['legacy_id']);
-            echo json_encode($summary);
+            json_out(rent_arrears_for(null, $ownTenantId));
             exit();
         }
 
@@ -100,7 +97,7 @@ if ($method === 'GET') {
 
         foreach ($cursor as $t) {
             $t = docToArray($t);
-            $summary = deposit_summary((int) $t['legacy_id']);
+            $summary = rent_arrears_for(null, (int) $t['legacy_id']);
             if ((float) $summary['total_due'] <= 0) {
                 continue;
             }
@@ -108,14 +105,19 @@ if ($method === 'GET') {
             $rows[] = $t;
         }
 
-        echo json_encode($rows);
+        json_out($rows);
         exit();
     }
 
     // Standard rent register.
     $filter = [];
     if (!$isStaff) {
-        $filter['tenant_id'] = strToObjectId($user->user_id ?? '');
+        $ownTenantId = rent_tenant_id_for_user($user, $isStaff);
+        if ($ownTenantId === null) {
+            json_out(["records" => []]);
+            exit();
+        }
+        $filter['tenant_id'] = $ownTenantId;
     }
 
     if ($billingPeriod !== null) {
@@ -163,7 +165,7 @@ if ($method === 'GET') {
         $records[] = $r;
     }
 
-    echo json_encode([
+    json_out([
         'periodKey' => $billingPeriod,
         'periodState' => $billingPeriodState,
         'records' => $records,
@@ -263,7 +265,7 @@ if ($method === 'POST') {
     if ($action === 'submit_eft') {
         if ($isStaff) {
             permission_require($actor, 'payments.verify_eft');
-        } elseif ((int) $record['tenant_id'] !== (int) $user->user_id) {
+        } elseif ((int) $record['tenant_id'] !== (int) (rent_tenant_id_for_user($user, $isStaff) ?? 0)) {
             security_json_response(403, ["message" => 'You can only submit proof for your own rent.']);
         }
 
@@ -297,13 +299,13 @@ if ($method === 'POST') {
 
         $rentsCol->updateOne(
             ['_id' => $result->getInsertedId()],
-            ['$set' => ['legacy_id' => (int) $result->getInsertedId()]]
-        ]);
+            ['$set' => ['legacy_id' => 0]]
+        );
 
         $rentCol->updateOne(
             ['_id' => $rentId],
             ['$set' => ['status' => 'Submitted', 'updated_at' => new DateTime()]]
-        ]);
+        );
 
         audit_log((int) $user->user_id, 'rent.eft_submitted', [
             'entity_type' => 'rent_record',
@@ -417,10 +419,6 @@ if ($method === 'POST') {
         ]);
 
         $paymentId = (string) $result->getInsertedId();
-        $rentsCol->updateOne(
-            ['_id' => $result->getInsertedId()],
-            ['$set' => ['legacy_id' => (int) $result->getInsertedId()]]
-        ]);
 
         $receiptNumber = 'RCPT-' . date('Ymd') . '-' . str_pad((string) $paymentId, 6, '0', STR_PAD_LEFT);
 
@@ -432,7 +430,7 @@ if ($method === 'POST') {
         $rentCol->updateOne(
             ['_id' => $rentId],
             ['$set' => ['status' => 'Paid', 'updated_at' => new DateTime()]]
-        ]);
+        );
 
         audit_log((int) $user->user_id, 'rent.card_machine_payment', [
             'entity_type' => 'rent_record',
@@ -491,7 +489,7 @@ if ($method === 'POST') {
         $rentCol->updateOne(
             ['_id' => $rentId],
             ['$set' => ['status' => 'Rejected', 'updated_at' => new DateTime()]]
-        ]);
+        );
 
         audit_log((int) $user->user_id, 'rent.eft_rejected', [
             'entity_type' => 'rent_record',

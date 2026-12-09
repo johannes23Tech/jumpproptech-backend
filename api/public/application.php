@@ -9,10 +9,10 @@
 // Security: rate-limited per client IP. Validates the unit-scoped token
 // and creates a tenant_application with status 'submitted'.
 
-require_once '../../config/db.php';
-require_once '../../config/security.php';
-require_once '../../config/audit.php';
-require_once '../../config/onboarding.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/audit.php';
+require_once __DIR__ . '/../../config/onboarding.php';
 
 $ip = security_client_ip();
 
@@ -26,11 +26,11 @@ $applicationsCollection = getCollection('tenant_applications');
 $onboardingTokensCollection = getCollection('onboarding_tokens');
 
 // Rate limit public applications
-$retry = security_rate_limit_retry($conn, 'public_application', $ip);
+$retry = security_rate_limit_retry('public_application', $ip);
 if ($retry > 0) {
     security_json_response(429, ['message' => 'Too many applications from this connection. Please try again later.'], ['Retry-After' => (string) $retry]);
 }
-security_rate_limit_hit($conn, 'public_application', $ip, 10, 3600, 1800);
+security_rate_limit_hit('public_application', $ip, 10, 3600, 1800);
 
 $data = json_decode(file_get_contents('php://input'));
 if (!is_object($data)) {
@@ -40,7 +40,7 @@ if (!is_object($data)) {
 $token = isset($data->token) && is_string($data->token) ? trim($data->token) : '';
 
 // Find active token
-$tokenDoc = $tokensCollection->findOne([
+$tokenDoc = $onboardingTokensCollection->findOne([
     'token_hash' => hash('sha256', $token),
     'revoked_at' => null,
     'used_at' => null,
@@ -53,7 +53,8 @@ if (!$tokenDoc) {
     ]);
 }
 
-$unitId = $tokenDoc['unit_id'];
+$tokenDoc = docToArray($tokenDoc);
+$unitId = (int) ($tokenDoc['unit_id'] ?? 0);
 
 // Validate required personal information.
 $fullName = security_clean_text($data->full_name ?? '', 100);
@@ -135,7 +136,7 @@ if (!$termsAccepted) {
 
 // Check for existing open application for this unit and email.
 $openCheck = $applicationsCollection->findOne([
-    'unit_id' => $tokenDoc['unit_id'],
+    'unit_id' => $unitId,
     'email' => $email,
     'status' => ['$in' => ['submitted', 'reviewing']]
 ]);
@@ -145,14 +146,15 @@ if ($openCheck) {
 }
 
 try {
-    $result = $applicationsCollection->insertOne([
-        'unit_id' => $tokenDoc['unit_id'],
-        'token_id' => $tokenDoc['_id'],
+    $insert = db_insert('tenant_applications', [
+        'unit_id' => $unitId,
+        'token_id' => (int) ($tokenDoc['legacy_id'] ?? 0),
         'full_name' => $fullName,
         'id_number' => $idNumber !== '' ? $idNumber : null,
         'date_of_birth' => $dateOfBirth !== '' ? $dateOfBirth : null,
         'contact_phone' => $contactPhone,
         'whatsapp_phone' => $whatsappPhone !== '' ? $whatsappPhone : null,
+        'phone' => $contactPhone,
         'email' => $email,
         'current_address' => $currentAddress !== '' ? $currentAddress : null,
         'emergency_contact_name' => $emergencyName !== '' ? $emergencyName : null,
@@ -169,29 +171,27 @@ try {
         'additional_info' => $additionalInfo !== '' ? $additionalInfo : null,
         'documents' => $documents,
         'status' => 'submitted',
-        'created_at' => new DateTime(),
-        'updated_at' => new DateTime()
     ]);
 
-    $applicationId = $result->getInsertedId();
+    $applicationId = (int) $insert['id'];
 
     // Consume the token - it's first-time only
-    $tokensCollection->updateOne(
-        ['_id' => $tokenDoc['_id']],
+    $onboardingTokensCollection->updateOne(
+        ['legacy_id' => (int) ($tokenDoc['legacy_id'] ?? 0)],
         ['$set' => ['used_at' => new DateTime()]]
     );
 
-    audit_log($conn, null, 'application.submitted', [
+    audit_log(null, 'application.submitted', [
         'actor_email' => $email,
         'entity_type' => 'tenant_application',
-        'entity_id' => (string) $applicationId,
-        'meta' => ['unit_id' => (string) $tokenDoc['unit_id'], 'documents' => count($documents)],
+        'entity_id' => $applicationId,
+        'meta' => ['unit_id' => $unitId, 'documents' => count($documents)],
     ]);
 
     security_json_response(201, [
         'message' => 'Your application has been successfully submitted.',
         'reference' => 'APP-' . str_pad((string) $applicationId, 6, '0', STR_PAD_LEFT),
-        'application_id' => (string) $applicationId,
+        'application_id' => $applicationId,
     ]);
 } catch (Throwable $e) {
     error_log('Application submission failed: ' . $e->getMessage());

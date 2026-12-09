@@ -1,5 +1,5 @@
 <?php
-// api/auth/update-phone.php — Change phone number (requires re-verification)
+// api/auth/update-phone.php â€” Change phone number (requires re-verification)
 //
 // POST /api/auth/update-phone.php
 // Body: { phone_number, password }
@@ -9,11 +9,11 @@
 
 declare(strict_types=1);
 
-require_once '../../config/db.php';
-require_once '../../config/security.php';
-require_once '../../config/sms.php';
-require_once '../../config/audit.php';
-require_once '../../middleware/check_role.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/sms.php';
+require_once __DIR__ . '/../../config/audit.php';
+require_once __DIR__ . '/../../middleware/check_role.php';
 
 $user = authenticate();
 $data = json_decode(file_get_contents("php://input"), true);

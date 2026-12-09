@@ -1,11 +1,11 @@
 <?php
 // POST /api/auth/mfa_enable.php - confirm a TOTP code and turn MFA on.
-require_once '../../config/db.php';
-require_once '../../config/security.php';
-require_once '../../config/audit.php';
-require_once '../../config/mfa.php';
-require_once '../../config/sessions.php';
-require_once '../../middleware/check_role.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/audit.php';
+require_once __DIR__ . '/../../config/mfa.php';
+require_once __DIR__ . '/../../config/sessions.php';
+require_once __DIR__ . '/../../middleware/check_role.php';
 
 const MFA_MAX_ATTEMPTS = 5;
 const MFA_WINDOW = 900;
@@ -23,7 +23,7 @@ if ($code === '') {
     security_json_response(400, ["message" => "Enter the 6-digit code from your authenticator app."]);
 }
 
-$retryAfter = security_rate_limit_retry($conn, 'mfa_verify', (string) $userId);
+$retryAfter = security_rate_limit_retry('mfa_verify', (string) $userId);
 if ($retryAfter > 0) {
     security_json_response(
         429,
@@ -32,7 +32,7 @@ if ($retryAfter > 0) {
     );
 }
 
-$state = mfa_user_state($conn, $userId);
+$state = mfa_user_state($userId);
 if ($state === null) {
     security_json_response(503, ["message" => "Multi-factor authentication is temporarily unavailable."]);
 }
@@ -45,9 +45,9 @@ if (!empty($state['enabled'])) {
 
 $usedStep = null;
 if (!mfa_verify_code((string) $state['secret'], $code, $usedStep)) {
-    $lockSeconds = security_rate_limit_hit($conn, 'mfa_verify', (string) $userId, MFA_MAX_ATTEMPTS, MFA_WINDOW, MFA_LOCK);
+    $lockSeconds = security_rate_limit_hit('mfa_verify', (string) $userId, MFA_MAX_ATTEMPTS, MFA_WINDOW, MFA_LOCK);
 
-    audit_log($conn, $userId, 'auth.mfa.enable_failed', [
+    audit_log($userId, 'auth.mfa.enable_failed', [
         'outcome' => $lockSeconds > 0 ? 'denied' : 'failure',
         'entity_type' => 'user',
         'entity_id' => $userId,
@@ -68,48 +68,51 @@ if (!mfa_verify_code((string) $state['secret'], $code, $usedStep)) {
 $recoveryCodes = mfa_generate_recovery_codes();
 
 try {
-    $conn->beginTransaction();
+    $usersCol = getCollection('users');
 
-    $stmt = $conn->prepare(
-        "UPDATE users SET mfa_enabled = 1, mfa_recovery_codes = :codes,
-                          mfa_last_step = :step, token_version = token_version + 1
-         WHERE id = :id AND mfa_enabled = 0
-           AND (mfa_last_step IS NULL OR mfa_last_step < :step)"
+    $result = $usersCol->updateOne(
+        [
+            'legacy_id' => $userId,
+            'mfa_enabled' => 0,
+            '$or' => [
+                ['mfa_last_step' => null],
+                ['mfa_last_step' => ['$lt' => $usedStep]],
+            ],
+        ],
+        [
+            '$set' => [
+                'mfa_enabled' => 1,
+                'mfa_recovery_codes' => mfa_hash_recovery_codes($recoveryCodes),
+                'mfa_last_step' => $usedStep,
+                'updated_at' => new DateTime(),
+            ],
+            '$inc' => ['token_version' => 1],
+        ]
     );
-    $stmt->execute([
-        ':codes' => mfa_hash_recovery_codes($recoveryCodes),
-        ':step' => $usedStep,
-        ':id' => $userId,
-    ]);
 
-    // rowCount() !== 1 means the code was already used, MFA was enabled by a
+    // modifiedCount !== 1 means the code was already used, MFA was enabled by a
     // concurrent request, or the step was replayed. Never hand out recovery
     // codes in that case.
-    if ($stmt->rowCount() !== 1) {
-        $conn->rollBack();
+    if ($result->getModifiedCount() !== 1) {
         security_json_response(409, [
             "message" => "That code has already been used or MFA is already enabled. Start setup again.",
         ]);
     }
 
-    $versionStmt = $conn->prepare("SELECT token_version, role FROM users WHERE id = :id LIMIT 1");
-    $versionStmt->execute([':id' => $userId]);
-    $row = $versionStmt->fetch(PDO::FETCH_ASSOC);
-
-    $conn->commit();
+    $row = $usersCol->findOne(
+        ['legacy_id' => $userId],
+        ['projection' => ['token_version' => 1, 'role' => 1]]
+    );
 } catch (Throwable $e) {
-    if ($conn->inTransaction()) {
-        $conn->rollBack();
-    }
     error_log('MFA enable failed: ' . $e->getMessage());
     security_json_response(500, ["message" => "Multi-factor authentication could not be enabled."]);
 }
 
-security_rate_limit_clear($conn, 'mfa_verify', (string) $userId);
+security_rate_limit_clear('mfa_verify', (string) $userId);
 
-session_revoke_all_for_user($conn, $userId, 'mfa_enabled');
+session_revoke_all_for_user($userId, 'mfa_enabled');
 
-audit_log($conn, $userId, 'auth.mfa.enabled', [
+audit_log($userId, 'auth.mfa.enabled', [
     'entity_type' => 'user',
     'entity_id' => $userId,
 ]);
@@ -120,7 +123,7 @@ $mint = jwt_mint_access_token([
     'role' => $row['role'] ?? $user->role,
     'token_version' => (int) ($row['token_version'] ?? 0),
 ]);
-session_record($conn, $mint);
+session_record($mint);
 
 security_json_response(200, [
     "message" => "Multi-factor authentication is now enabled. Store your recovery codes somewhere safe.",

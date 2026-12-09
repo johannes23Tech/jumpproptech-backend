@@ -5,10 +5,10 @@
 // GET: returns role definitions, permissions per role, user counts per role,
 // and recent role/permission-related audit events.
 
-require_once '../../config/db.php';
-require_once '../../config/security.php';
-require_once '../../config/permissions.php';
-require_once '../../middleware/check_role.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/permissions.php';
+require_once __DIR__ . '/../../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -20,19 +20,15 @@ if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
 
 $counts = [];
 try {
-    $stmt = $conn->query(
-        "SELECT
-            CASE
-              WHEN role = 'tenant' OR account_type = 'tenant' THEN 'tenant'
-              WHEN staff_role IS NOT NULL AND staff_role <> '' THEN staff_role
-              ELSE role
-            END AS role_key,
-            COUNT(*) AS cnt
-         FROM users
-         GROUP BY role_key"
-    );
-    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-        $counts[(string) $row['role_key']] = (int) $row['cnt'];
+    foreach (getCollection('users')->find([], ['projection' => ['role' => 1, 'account_type' => 1, 'staff_role' => 1]]) as $row) {
+        if (($row['role'] ?? null) === 'tenant' || ($row['account_type'] ?? null) === 'tenant') {
+            $roleKey = 'tenant';
+        } elseif (!empty($row['staff_role'])) {
+            $roleKey = (string) $row['staff_role'];
+        } else {
+            $roleKey = (string) ($row['role'] ?? 'unknown');
+        }
+        $counts[$roleKey] = ($counts[$roleKey] ?? 0) + 1;
     }
 } catch (Throwable $e) {
     // best effort
@@ -40,30 +36,31 @@ try {
 
 $recent = [];
 try {
-    $stmt = $conn->prepare(
-        "SELECT id, actor_user_id, actor_email, action, entity_type, entity_id, outcome, meta, created_at
-         FROM audit_logs
-         WHERE action LIKE 'staff.%' OR action LIKE 'admin.account.role%' OR action LIKE 'admin.account.%'
-         ORDER BY id DESC
-         LIMIT 50"
+    $cursor = getCollection('audit_logs')->find(
+        ['$or' => [
+            ['action' => ['$regex' => '^staff\.']],
+            ['action' => ['$regex' => '^admin\.account\.role']],
+            ['action' => ['$regex' => '^admin\.account\.']],
+        ]],
+        ['sort' => ['legacy_id' => -1], 'limit' => 50]
     );
-    $stmt->execute();
-    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-        $meta = $row['meta'];
+    foreach ($cursor as $row) {
+        $row = docToArray($row);
+        $meta = $row['meta'] ?? null;
         if (is_string($meta) && $meta !== '') {
-            $d = json_decode($meta, true);
-            if (json_last_error() === JSON_ERROR_NONE) $meta = $d;
+            $decoded = json_decode($meta, true);
+            if (json_last_error() === JSON_ERROR_NONE) $meta = $decoded;
         }
         $recent[] = [
-            'id' => (int) $row['id'],
+            'id' => (int) ($row['legacy_id'] ?? 0),
             'actor_user_id' => isset($row['actor_user_id']) ? (int) $row['actor_user_id'] : null,
-            'actor_email' => $row['actor_email'],
-            'action' => $row['action'],
-            'entity_type' => $row['entity_type'],
+            'actor_email' => $row['actor_email'] ?? null,
+            'action' => $row['action'] ?? null,
+            'entity_type' => $row['entity_type'] ?? null,
             'entity_id' => isset($row['entity_id']) ? (int) $row['entity_id'] : null,
-            'outcome' => $row['outcome'],
+            'outcome' => $row['outcome'] ?? null,
             'meta' => $meta,
-            'created_at' => $row['created_at'],
+            'created_at' => normalize_bson($row['created_at'] ?? null),
         ];
     }
 } catch (Throwable $e) {

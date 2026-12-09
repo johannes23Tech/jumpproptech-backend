@@ -7,18 +7,20 @@
 // GET  ?user_id=&status=active|revoked|expired|all&limit=&offset=
 // POST { action: revoke_session, id } or { action: revoke_user, user_id }
 
-require_once '../../config/db.php';
-require_once '../../config/security.php';
-require_once '../../config/audit.php';
-require_once '../../config/permissions.php';
-require_once '../../config/sessions.php';
-require_once '../../middleware/check_role.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/audit.php';
+require_once __DIR__ . '/../../config/permissions.php';
+require_once __DIR__ . '/../../config/sessions.php';
+require_once __DIR__ . '/../../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
 permission_require_super_admin($actor);
 
 $method = $_SERVER['REQUEST_METHOD'];
+$sessionsCol = getCollection('user_sessions');
+$usersCol = getCollection('users');
 
 if ($method === 'GET') {
     $userId = filter_var($_GET['user_id'] ?? null, FILTER_VALIDATE_INT);
@@ -31,69 +33,48 @@ if ($method === 'GET') {
     if ($limit > 300) $limit = 300;
     if ($offset === false || $offset < 0) $offset = 0;
 
-    if (!session_table($conn)) {
-        security_json_response(200, ['sessions' => [], 'total' => 0, 'limit' => $limit, 'offset' => $offset, 'available' => false]);
-    }
-
-    $where = [];
-    $params = [];
-
+    $filter = [];
     if ($userId !== false && $userId !== null && $userId > 0) {
-        $where[] = 's.user_id = :user_id';
-        $params[':user_id'] = $userId;
+        $filter['user_id'] = $userId;
     }
 
+    $now = new DateTime();
     if ($status === 'active') {
-        $where[] = 's.revoked_at IS NULL AND s.expires_at > UTC_TIMESTAMP()';
+        $filter['revoked_at'] = null;
+        $filter['expires_at'] = ['$gt' => $now];
     } elseif ($status === 'revoked') {
-        $where[] = 's.revoked_at IS NOT NULL';
+        $filter['revoked_at'] = ['$ne' => null];
     } elseif ($status === 'expired') {
-        $where[] = 's.revoked_at IS NULL AND s.expires_at <= UTC_TIMESTAMP()';
+        $filter['revoked_at'] = null;
+        $filter['expires_at'] = ['$lte' => $now];
     }
 
-    $whereSql = $where ? ('WHERE ' . implode(' AND ', $where)) : '';
-
-    $sql = "SELECT s.id, s.user_id, s.ip, s.user_agent, s.issued_at, s.expires_at, s.last_seen_at,
-                   s.revoked_at, s.revoke_reason, s.created_at,
-                   u.full_name, u.email, u.staff_role, u.role AS legacy_role, u.token_version
-            FROM user_sessions s
-            JOIN users u ON s.user_id = u.id
-            $whereSql
-            ORDER BY s.id DESC
-            LIMIT :limit OFFSET :offset";
-
-    $stmt = $conn->prepare($sql);
-    foreach ($params as $k => $v) $stmt->bindValue($k, $v);
-    $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
-    $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
-    $stmt->execute();
+    $total = (int) $sessionsCol->countDocuments($filter);
 
     $sessions = [];
-    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+    foreach ($sessionsCol->find($filter, ['sort' => ['legacy_id' => -1], 'skip' => $offset, 'limit' => $limit]) as $row) {
+        $row = docToArray($row);
+        $account = $usersCol->findOne(['legacy_id' => (int) ($row['user_id'] ?? 0)]);
         $sessions[] = [
-            'id' => (int) $row['id'],
-            'user_id' => (int) $row['user_id'],
-            'user_name' => $row['full_name'],
-            'user_email' => $row['email'],
-            'user_role' => $row['staff_role'] ?: $row['legacy_role'],
-            'ip' => $row['ip'],
-            'user_agent' => $row['user_agent'],
-            'issued_at' => $row['issued_at'],
-            'expires_at' => $row['expires_at'],
-            'last_seen_at' => $row['last_seen_at'],
-            'revoked_at' => $row['revoked_at'],
-            'revoke_reason' => $row['revoke_reason'],
-            'token_version' => (int) ($row['token_version'] ?? 0),
+            'id' => (int) ($row['legacy_id'] ?? 0),
+            'user_id' => (int) ($row['user_id'] ?? 0),
+            'user_name' => $account['full_name'] ?? null,
+            'user_email' => $account['email'] ?? null,
+            'user_role' => $account['staff_role'] ?? ($account['role'] ?? null),
+            'ip' => $row['ip'] ?? null,
+            'user_agent' => $row['user_agent'] ?? null,
+            'issued_at' => normalize_bson($row['issued_at'] ?? null),
+            'expires_at' => normalize_bson($row['expires_at'] ?? null),
+            'last_seen_at' => normalize_bson($row['last_seen_at'] ?? null),
+            'revoked_at' => normalize_bson($row['revoked_at'] ?? null),
+            'revoke_reason' => $row['revoke_reason'] ?? null,
+            'token_version' => (int) ($account['token_version'] ?? 0),
         ];
     }
 
-    $countStmt = $conn->prepare("SELECT COUNT(*) FROM user_sessions s $whereSql");
-    foreach ($params as $k => $v) $countStmt->bindValue($k, $v);
-    $countStmt->execute();
-
     security_json_response(200, [
         'sessions' => $sessions,
-        'total' => (int) $countStmt->fetchColumn(),
+        'total' => $total,
         'limit' => $limit,
         'offset' => $offset,
         'available' => true,
@@ -114,11 +95,10 @@ if ($method === 'POST') {
         if ($targetUserId === false || $targetUserId < 1) {
             security_json_response(400, ['message' => 'A valid user id is required.']);
         }
-        $conn->prepare('UPDATE users SET token_version = token_version + 1 WHERE id = :id')
-            ->execute([':id' => $targetUserId]);
-        session_revoke_all_for_user($conn, (int) $targetUserId, 'admin_revoke_user_sessions');
+        $usersCol->updateOne(['legacy_id' => $targetUserId], ['$inc' => ['token_version' => 1]]);
+        session_revoke_all_for_user((int) $targetUserId, 'admin_revoke_user_sessions');
 
-        audit_log($conn, (int) $user->user_id, 'admin.sessions.revoked_user', [
+        audit_log((int) $user->user_id, 'admin.sessions.revoked_user', [
             'entity_type' => 'user',
             'entity_id' => (int) $targetUserId,
         ]);
@@ -130,21 +110,18 @@ if ($method === 'POST') {
     // user (global) and mark records accordingly. This is explicit and safe.
     if ($action === 'revoke_session') {
         $sessionId = filter_var($data->id ?? 0, FILTER_VALIDATE_INT);
-        if ($sessionId === false || $sessionId < 1 || !session_table($conn)) {
+        if ($sessionId === false || $sessionId < 1) {
             security_json_response(400, ['message' => 'A valid session id is required.']);
         }
-        $row = $conn->prepare('SELECT id, user_id, revoked_at FROM user_sessions WHERE id = :id LIMIT 1');
-        $row->execute([':id' => $sessionId]);
-        $s = $row->fetch(PDO::FETCH_ASSOC);
-        if (!$s) {
+        $session = $sessionsCol->findOne(['legacy_id' => $sessionId]);
+        if (!$session) {
             security_json_response(404, ['message' => 'Session not found.']);
         }
-        $targetUserId = (int) $s['user_id'];
-        $conn->prepare('UPDATE users SET token_version = token_version + 1 WHERE id = :id')
-            ->execute([':id' => $targetUserId]);
-        session_revoke_all_for_user($conn, $targetUserId, 'admin_revoke_session_request');
+        $targetUserId = (int) ($session['user_id'] ?? 0);
+        $usersCol->updateOne(['legacy_id' => $targetUserId], ['$inc' => ['token_version' => 1]]);
+        session_revoke_all_for_user($targetUserId, 'admin_revoke_session_request');
 
-        audit_log($conn, (int) $user->user_id, 'admin.sessions.revoked', [
+        audit_log((int) $user->user_id, 'admin.sessions.revoked', [
             'entity_type' => 'user_session',
             'entity_id' => (int) $sessionId,
             'meta' => ['user_id' => $targetUserId, 'scope' => 'user_all_tokens_rotated'],

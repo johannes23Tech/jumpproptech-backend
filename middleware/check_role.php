@@ -42,7 +42,7 @@ function auth_request_header(string $name): ?string
 }
 
 function authenticate() {
-    global $conn; // Access the PDO connection from db.php
+    require_once __DIR__ . '/../config/db.php';
 
     $authHeader = auth_request_header('Authorization');
 
@@ -76,14 +76,9 @@ function authenticate() {
         }
 
         // Never trust the role in the token: fetch the current role,
-        // account state and token version from the DB.
-        $userStmt = $conn->prepare(
-            "SELECT role, subscription_status, token_version,
-                    staff_role, account_type, company_id, is_active
-             FROM users WHERE id = :id LIMIT 1"
-        );
-        $userStmt->execute([':id' => $decoded->user_id]);
-        $currentUser = $userStmt->fetch(PDO::FETCH_ASSOC);
+        // account state and token version from the database.
+        $usersCol = getCollection('users');
+        $currentUser = $usersCol->findOne(['legacy_id' => (int) $decoded->user_id]);
 
         if (!$currentUser) {
             security_json_response(401, ["message" => "Invalid or expired token."]);
@@ -95,23 +90,23 @@ function authenticate() {
         }
 
         // Bumping token_version invalidates every token issued before the bump.
-        if ((int) $decoded->ver !== (int) $currentUser['token_version']) {
+        if ((int) $decoded->ver !== (int) ($currentUser['token_version'] ?? 0)) {
             security_json_response(401, ["message" => "Session expired. Please log in again."]);
         }
 
         // Single-device logout: reject tokens placed on the denylist.
-        if (security_token_is_revoked($conn, (string) $decoded->jti)) {
+        if (security_token_is_revoked((string) $decoded->jti)) {
             security_json_response(401, ["message" => "Session expired. Please log in again."]);
         }
 
         // Keep the legacy role for endpoints that still use it, and expose the
         // approved role + permission context for new checks.
-        $decoded->role = $currentUser['role'];
-        $decoded->legacy_role = $currentUser['role'];
+        $decoded->role = $currentUser['role'] ?? 'tenant';
+        $decoded->legacy_role = $currentUser['role'] ?? 'tenant';
         $decoded->staff_role = $currentUser['staff_role'] ?? null;
-        $decoded->account_type = $currentUser['account_type'] ?? ($currentUser['role'] === 'tenant' ? 'tenant' : 'staff');
+        $decoded->account_type = $currentUser['account_type'] ?? (($currentUser['role'] ?? 'tenant') === 'tenant' ? 'tenant' : 'staff');
         $decoded->company_id = isset($currentUser['company_id']) ? (int) $currentUser['company_id'] : null;
-        $decoded->effective_role = permission_role_for_user($currentUser);
+        $decoded->effective_role = permission_role_for_user(docToArray($currentUser));
 
         // The SaaS subscription gate is retired: JUMP PROPTECH is an internal
         // company system, not a subscription product. The column remains
@@ -121,7 +116,7 @@ function authenticate() {
         // covered, not just the screens that hide buttons.
         $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
         if ($decoded->effective_role === 'auditor' && !in_array($method, ['GET', 'HEAD', 'OPTIONS'], true)) {
-            audit_log($conn, (int) $decoded->user_id, 'auth.permission_denied', [
+            audit_log((int) $decoded->user_id, 'auth.permission_denied', [
                 'entity_type' => 'route',
                 'outcome' => 'denied',
                 'meta' => ['role' => 'auditor', 'method' => $method, 'path' => (string) ($_SERVER['REQUEST_URI'] ?? '')],

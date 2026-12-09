@@ -1,9 +1,9 @@
 <?php
-require_once '../../config/db.php';
-require_once '../../config/security.php';
-require_once '../../config/audit.php';
-require_once '../../config/permissions.php';
-require_once '../../middleware/check_role.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/audit.php';
+require_once __DIR__ . '/../../config/permissions.php';
+require_once __DIR__ . '/../../middleware/check_role.php';
 
 $user = authenticate();
 
@@ -34,17 +34,17 @@ if ($policyError !== null) {
     security_json_response(400, ["message" => $policyError]);
 }
 
-$retryAfter = security_rate_limit_retry($conn, 'create_landlord', (string) $user->user_id);
+$retryAfter = security_rate_limit_retry('create_landlord', (string) $user->user_id);
 if ($retryAfter > 0) {
     security_json_response(429, ["message" => "Too many requests. Please try again later."], ["Retry-After" => (string) $retryAfter]);
 }
 
 try {
+    $usersCol = getCollection('users');
+
     // Check if email exists
-    $check = $conn->prepare("SELECT id FROM users WHERE email = :email");
-    $check->execute([':email' => $email]);
-    if ($check->rowCount() > 0) {
-        audit_log($conn, (int) $user->user_id, 'admin.landlord.create_rejected', [
+    if ($usersCol->findOne(['email' => $email]) !== null) {
+        audit_log((int) $user->user_id, 'admin.landlord.create_rejected', [
             'actor_email' => $user->email ?? null,
             'outcome' => 'failure',
             'meta' => ['reason' => 'email_exists', 'target_email' => $email],
@@ -52,26 +52,24 @@ try {
         security_json_response(400, ["message" => "Email already exists."]);
     }
 
-    // Create Landlord
-    $role = 'landlord';
-    $hash = security_hash_password($data->password);
-
-    $query = "INSERT INTO users (full_name, email, password_hash, phone, role)
-              VALUES (:name, :email, :hash, :phone, :role)";
-    $stmt = $conn->prepare($query);
-    $stmt->execute([
-        ':name' => $fullName,
-        ':email' => $email,
-        ':hash' => $hash,
-        ':phone' => $phone,
-        ':role' => $role
+    $insert = db_insert('users', [
+        'full_name' => $fullName,
+        'email' => $email,
+        'password_hash' => security_hash_password($data->password),
+        'phone_number' => $phone !== '' ? $phone : null,
+        'role' => 'landlord',
+        'account_type' => 'staff',
+        'is_active' => 1,
+        'email_verified' => true,
+        'phone_verified' => false,
+        'token_version' => 0,
     ]);
 
-    $newId = (int) $conn->lastInsertId();
+    $newId = (int) $insert['id'];
 
-    security_rate_limit_hit($conn, 'create_landlord', (string) $user->user_id, 20, 3600, 3600);
+    security_rate_limit_hit('create_landlord', (string) $user->user_id, 20, 3600, 3600);
 
-    audit_log($conn, (int) $user->user_id, 'admin.landlord.created', [
+    audit_log((int) $user->user_id, 'admin.landlord.created', [
         'actor_email' => $user->email ?? null,
         'entity_type' => 'user',
         'entity_id' => $newId,
@@ -79,7 +77,7 @@ try {
     ]);
 
     security_json_response(201, ["message" => "Landlord created successfully.", "id" => $newId]);
-} catch (PDOException $e) {
+} catch (Throwable $e) {
     error_log('Landlord creation failed: ' . $e->getMessage());
     security_json_response(500, ["message" => "Landlord could not be created."]);
 }

@@ -1,9 +1,9 @@
 <?php
-require_once '../../config/db.php';
-require_once '../../config/security.php';
-require_once '../../config/audit.php';
-require_once '../../config/permissions.php';
-require_once '../../middleware/check_role.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/audit.php';
+require_once __DIR__ . '/../../config/permissions.php';
+require_once __DIR__ . '/../../middleware/check_role.php';
 
 $user = authenticate();
 
@@ -31,21 +31,23 @@ if ($landlordId === false || $landlordId < 1 || !in_array($status, $allowedStatu
     ]);
 }
 
-// Confirm the target really is a landlord before changing anything.
-$check = $conn->prepare("SELECT id FROM users WHERE id = :id AND role = 'landlord' LIMIT 1");
-$check->execute([':id' => $landlordId]);
+// Confirm the target really is a landlord/owner account before changing anything.
+$usersCol = getCollection('users');
+$target = $usersCol->findOne([
+    'legacy_id' => $landlordId,
+    'role' => ['$in' => ['landlord', 'property_manager', 'administrator']],
+]);
 
-if (!$check->fetchColumn()) {
+if (!$target) {
     security_json_response(404, ["message" => "Landlord not found."]);
 }
 
-$stmt = $conn->prepare("UPDATE users SET subscription_status = :status WHERE id = :id AND role = 'landlord'");
-$stmt->execute([
-    ':status' => $status,
-    ':id' => $landlordId,
-]);
+$usersCol->updateOne(
+    ['legacy_id' => $landlordId],
+    ['$set' => ['subscription_status' => $status, 'updated_at' => new DateTime()]]
+);
 
-audit_log($conn, (int) $user->user_id, 'admin.subscription.updated', [
+audit_log((int) $user->user_id, 'admin.subscription.updated', [
     'actor_email' => $user->email ?? null,
     'entity_type' => 'user',
     'entity_id' => (int) $landlordId,

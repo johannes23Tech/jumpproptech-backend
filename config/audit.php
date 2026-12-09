@@ -1,8 +1,6 @@
 <?php
-// config/audit.php — MongoDB native (Azure/MySQL removed)
-//
-// Append-only security audit trail. Writes are best-effort: an audit failure
-// must never break a login or a payment.
+require_once __DIR__ . '/db.php';
+require_once __DIR__ . '/security.php';
 
 function audit_log(?int $actorId, string $action, array $options = []): void
 {

@@ -1,7 +1,8 @@
 <?php
-require_once '../config/db.php';
-require_once '../config/permissions.php';
-require_once '../middleware/check_role.php';
+require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../config/permissions.php';
+require_once __DIR__ . '/../config/rent.php';
+require_once __DIR__ . '/../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -15,67 +16,84 @@ permission_require($actor, 'properties.view');
 $canViewPayments = permission_can($actor, 'payments.view');
 $canViewExpenses = permission_can($actor, 'expenses.view');
 
-// 1. Company-wide portfolio counts. JUMP PROPTECH owns the portfolio, so the
-// old per-landlord filter is retired.
-$stats = $conn->query(
-    "SELECT
-        (SELECT COUNT(*) FROM properties) as total_properties,
-        (SELECT COUNT(*) FROM units) as total_units,
-        (SELECT COUNT(*) FROM units WHERE status = 'Occupied') as occupied,
-        (SELECT COUNT(*) FROM units WHERE status = 'Vacant') as vacant"
-)->fetch(PDO::FETCH_ASSOC);
+// 1. Company-wide portfolio counts.
+$propsCol = getCollection('properties');
+$unitsCol = getCollection('units');
 
-// 2. Financial totals are only returned to staff who may see them.
-$stats['collected'] = 0;
-$stats['pending'] = 0;
+$totalProperties = (int) $propsCol->countDocuments([]);
+$occupied = (int) $unitsCol->countDocuments(['status' => 'Occupied']);
+$vacant = (int) $unitsCol->countDocuments(['status' => 'Vacant']);
+$stats = [
+    'total_properties' => $totalProperties,
+    'total_units' => $totalProperties === 0 ? 0 : (int) $unitsCol->countDocuments([]),
+    'occupied' => $occupied,
+    'vacant' => $vacant,
+    'collected' => 0.0,
+    'pending' => 0.0,
+];
 
+// 2. Financial totals for staff who may see them.
 if ($canViewPayments) {
-    $money = $conn->query(
-        "SELECT
-            SUM(CASE WHEN status = 'Paid' THEN amount ELSE 0 END) as collected,
-            SUM(CASE WHEN status = 'Pending' THEN amount ELSE 0 END) as pending
-         FROM rent_records"
-    )->fetch(PDO::FETCH_ASSOC);
-
-    $stats['collected'] = (float) ($money['collected'] ?? 0);
-    $stats['pending'] = (float) ($money['pending'] ?? 0);
+    $rentCol = getCollection('rent_records');
+    foreach ($rentCol->find(['status' => ['$in' => ['Paid', 'Pending']]]) as $row) {
+        $amount = (float) ($row['amount'] ?? 0);
+        if ($row['status'] === 'Paid') {
+            $stats['collected'] += $amount;
+        } else {
+            $stats['pending'] += $amount;
+        }
+    }
+    $stats['collected'] = round($stats['collected'], 2);
+    $stats['pending'] = round($stats['pending'], 2);
 }
 
-// 3. Chart data (last 6 months).
+// 3. Chart data (last 6 months) from paid rent and expenses.
 $chartData = [];
 $months = [];
 for ($i = 5; $i >= 0; $i--) {
-    $monthStr = date('Y-m', strtotime("-$i months"));
+    $dt = new DateTime('-' . $i . ' months');
+    $monthStr = $dt->format('Y-m');
     $months[$monthStr] = [
-        'month' => date('M', strtotime("-$i months")),
-        'income' => 0,
-        'expense' => 0
+        'month' => $dt->format('M'),
+        'income' => 0.0,
+        'expense' => 0.0,
     ];
 }
 
 if ($canViewPayments) {
-    $rentQuery = "SELECT DATE_FORMAT(month_for, '%Y-%m') as month, SUM(amount) as total
-                  FROM rent_records
-                  WHERE status = 'Paid'
-                  GROUP BY month";
-    foreach ($conn->query($rentQuery)->fetchAll(PDO::FETCH_ASSOC) as $row) {
-        if (isset($months[$row['month']])) {
-            $months[$row['month']]['income'] = (float) $row['total'];
+    $rentCol = getCollection('rent_records');
+    foreach ($rentCol->find(['status' => 'Paid']) as $row) {
+        $month = substr((string) ($row['month_for'] ?? ''), 0, 7);
+        if (isset($months[$month])) {
+            $months[$month]['income'] += (float) ($row['amount'] ?? 0);
         }
     }
 }
 
 if ($canViewExpenses) {
-    $expQuery = "SELECT DATE_FORMAT(expense_date, '%Y-%m') as month, SUM(amount) as total
-                 FROM expenses
-                 GROUP BY month";
-    foreach ($conn->query($expQuery)->fetchAll(PDO::FETCH_ASSOC) as $row) {
-        if (isset($months[$row['month']])) {
-            $months[$row['month']]['expense'] = (float) $row['total'];
+    $expensesCol = getCollection('expenses');
+    foreach ($expensesCol->find([]) as $row) {
+        $raw = $row['expense_date'] ?? null;
+        $month = '';
+        if ($raw instanceof DateTimeInterface) {
+            $month = $raw->format('Y-m');
+        } elseif (is_string($raw)) {
+            $month = substr($raw, 0, 7);
+        } elseif ($raw !== null) {
+            $month = substr((string) normalize_bson($raw), 0, 7);
+        }
+        if ($month !== '' && isset($months[$month])) {
+            $months[$month]['expense'] += (float) ($row['amount'] ?? 0);
         }
     }
 }
 
+foreach ($months as &$m) {
+    $m['income'] = round($m['income'], 2);
+    $m['expense'] = round($m['expense'], 2);
+}
+unset($m);
+
 $stats['chart_data'] = array_values($months);
 
-echo json_encode($stats);
+json_out($stats);

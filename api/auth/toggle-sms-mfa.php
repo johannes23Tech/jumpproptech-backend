@@ -1,19 +1,10 @@
 <?php
-// api/auth/toggle-sms-mfa.php — Enable/disable SMS OTP for login
-//
-// POST /api/auth/toggle-sms-mfa.php
-// Body: { enabled: true|false }
-//
-// Requires authentication. Only the account owner can toggle their own SMS MFA.
-
-declare(strict_types=1);
-
-require_once '../../config/db.php';
-require_once '../../config/security.php';
-require_once '../../config/audit.php';
-require_once '../../config/permissions.php';
-require_once '../../middleware/check_role.php';
-require_once '../../config/sms.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/audit.php';
+require_once __DIR__ . '/../../config/permissions.php';
+require_once __DIR__ . '/../../middleware/check_role.php';
+require_once __DIR__ . '/../../config/sms.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -27,7 +18,6 @@ if (!is_array($data)
 $enabled = (bool) $data['enabled'];
 $userId = (int) ($user->user_id ?? 0);
 
-// Users can only toggle their own SMS MFA
 if ($userId < 1) {
     security_json_response(403, ['message' => 'Unauthorized.']);
 }
@@ -39,7 +29,6 @@ if (!$userDoc) {
     security_json_response(404, ['message' => 'User not found.']);
 }
 
-// Phone must be verified before enabling SMS MFA
 if ($enabled && (int) ($userDoc['phone_verified'] ?? 0) !== 1) {
     security_json_response(400, ['message' => 'Phone number must be verified before enabling SMS MFA.']);
 }

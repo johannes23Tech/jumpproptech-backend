@@ -85,14 +85,13 @@ function contract_clean_document_url($value): ?string
  * LC-YYYYMMDD-XXXX. Random bytes avoid a predictable sequence; the UNIQUE
  * index plus this DB check make concurrent collisions a retry, never a duplicate.
  */
-function contract_reference_generate(PDO $conn): string
+function contract_reference_generate($conn = null): string
 {
-    $stmt = $conn->prepare('SELECT 1 FROM lease_contracts WHERE contract_reference = :ref LIMIT 1');
+    $contractsCol = getCollection('lease_contracts');
 
     for ($attempt = 0; $attempt < 25; $attempt++) {
         $reference = 'LC-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(2)));
-        $stmt->execute([':ref' => $reference]);
-        if ($stmt->fetchColumn() === false) {
+        if ($contractsCol->findOne(['contract_reference' => $reference]) === null) {
             return $reference;
         }
     }
@@ -184,23 +183,26 @@ function contract_payload_decode($value): stdClass
 /**
  * @return array<string,mixed>|null
  */
-function contract_find(PDO $conn, int $id): ?array
+function contract_find($conn, int $id): ?array
 {
-    $stmt = $conn->prepare(
-        "SELECT c.*, t.name AS tenant_name,
-                u.unit_number, u.property_id,
-                p.name AS property_name, p.address AS property_address
-         FROM lease_contracts c
-         JOIN tenants t ON c.tenant_id = t.id
-         JOIN units u ON c.unit_id = u.id
-         JOIN properties p ON u.property_id = p.id
-         WHERE c.id = :id
-         LIMIT 1"
-    );
-    $stmt->execute([':id' => $id]);
-    $row = $stmt->fetch(PDO::FETCH_ASSOC);
+    $contract = getCollection('lease_contracts')->findOne(['legacy_id' => $id]);
+    if ($contract === null) {
+        return null;
+    }
+    $row = docToArray($contract);
 
-    return $row !== false ? $row : null;
+    $tenant = !empty($row['tenant_id']) ? getCollection('tenants')->findOne(['legacy_id' => (int) $row['tenant_id']]) : null;
+    $unit = !empty($row['unit_id']) ? getCollection('units')->findOne(['legacy_id' => (int) $row['unit_id']]) : null;
+    $property = $unit && !empty($unit['property_id']) ? getCollection('properties')->findOne(['legacy_id' => (int) $unit['property_id']]) : null;
+
+    $row['id'] = (int) ($row['legacy_id'] ?? 0);
+    $row['tenant_name'] = $tenant['name'] ?? null;
+    $row['unit_number'] = $unit['unit_number'] ?? null;
+    $row['property_id'] = $unit ? (int) ($unit['property_id'] ?? 0) : null;
+    $row['property_name'] = $property['name'] ?? null;
+    $row['property_address'] = $property['address'] ?? null;
+
+    return $row;
 }
 
 function contract_is_editable(array $row): bool
@@ -331,131 +333,118 @@ function contract_serialize_detail(array $row, array $extra = []): array
 /**
  * @return array<int,array<string,mixed>>
  */
-function contract_clauses(PDO $conn, int $contractId): array
+function contract_clauses($conn, int $contractId): array
 {
-    $stmt = $conn->prepare(
-        'SELECT id, contract_id, clause_number, clause_title, clause_content,
-                enabled, display_order, source, created_at
-         FROM lease_contract_clauses
-         WHERE contract_id = :id
-         ORDER BY display_order ASC, clause_number ASC, id ASC'
+    $rows = [];
+    $cursor = getCollection('lease_contract_clauses')->find(
+        ['contract_id' => $contractId],
+        ['sort' => ['display_order' => 1, 'clause_number' => 1, 'legacy_id' => 1]]
     );
-    $stmt->execute([':id' => $contractId]);
-    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
-
-    return array_map(static function (array $row): array {
-        return [
-            'id' => (int) $row['id'],
-            'contract_id' => (int) $row['contract_id'],
-            'clause_number' => (int) $row['clause_number'],
-            'clause_title' => (string) $row['clause_title'],
-            'clause_content' => (string) $row['clause_content'],
-            'enabled' => (bool) $row['enabled'],
-            'display_order' => (int) $row['display_order'],
-            'source' => (string) $row['source'],
-            'created_at' => $row['created_at'],
+    foreach ($cursor as $doc) {
+        $row = docToArray($doc);
+        $rows[] = [
+            'id' => (int) ($row['legacy_id'] ?? 0),
+            'contract_id' => (int) ($row['contract_id'] ?? 0),
+            'clause_number' => (int) ($row['clause_number'] ?? 0),
+            'clause_title' => (string) ($row['clause_title'] ?? ''),
+            'clause_content' => (string) ($row['clause_content'] ?? ''),
+            'enabled' => (bool) ($row['enabled'] ?? false),
+            'display_order' => (int) ($row['display_order'] ?? 0),
+            'source' => (string) ($row['source'] ?? ''),
+            'created_at' => normalize_bson($row['created_at'] ?? null),
         ];
-    }, $rows);
+    }
+
+    return $rows;
 }
 
 /**
  * @return array<int,array<string,mixed>>
  */
-function contract_signatures(PDO $conn, int $contractId): array
+function contract_signatures($conn, int $contractId): array
 {
-    $stmt = $conn->prepare(
-        'SELECT id, contract_id, signer_role, signer_name, signature_method,
-                evidence_url, signed_at, recorded_by, created_at
-         FROM lease_contract_signatures
-         WHERE contract_id = :id
-         ORDER BY signed_at ASC, id ASC'
+    $rows = [];
+    $cursor = getCollection('lease_contract_signatures')->find(
+        ['contract_id' => $contractId],
+        ['sort' => ['signed_at' => 1, 'legacy_id' => 1]]
     );
-    $stmt->execute([':id' => $contractId]);
-    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
-
-    return array_map(static function (array $row): array {
-        return [
-            'id' => (int) $row['id'],
-            'contract_id' => (int) $row['contract_id'],
-            'signer_role' => (string) $row['signer_role'],
-            'signer_name' => (string) $row['signer_name'],
-            'signature_method' => (string) $row['signature_method'],
-            'evidence_url' => $row['evidence_url'],
-            'signed_at' => $row['signed_at'],
+    foreach ($cursor as $doc) {
+        $row = docToArray($doc);
+        $rows[] = [
+            'id' => (int) ($row['legacy_id'] ?? 0),
+            'contract_id' => (int) ($row['contract_id'] ?? 0),
+            'signer_role' => (string) ($row['signer_role'] ?? ''),
+            'signer_name' => (string) ($row['signer_name'] ?? ''),
+            'signature_method' => (string) ($row['signature_method'] ?? ''),
+            'evidence_url' => $row['evidence_url'] ?? null,
+            'signed_at' => normalize_bson($row['signed_at'] ?? null),
             'recorded_by' => contract_nullable_int($row['recorded_by'] ?? null),
-            'created_at' => $row['created_at'],
+            'created_at' => normalize_bson($row['created_at'] ?? null),
         ];
-    }, $rows);
+    }
+
+    return $rows;
 }
 
 /**
  * @return array<int,array<string,mixed>>
  */
-function contract_versions(PDO $conn, int $contractId): array
+function contract_versions($conn, int $contractId): array
 {
-    $stmt = $conn->prepare(
-        'SELECT id, contract_id, version_number, previous_contract_id, document_url,
-                change_summary, created_by, created_at
-         FROM lease_contract_versions
-         WHERE contract_id = :id
-         ORDER BY version_number DESC, id DESC
-         LIMIT 100'
+    $rows = [];
+    $cursor = getCollection('lease_contract_versions')->find(
+        ['contract_id' => $contractId],
+        ['sort' => ['version_number' => -1, 'legacy_id' => -1], 'limit' => 100]
     );
-    $stmt->execute([':id' => $contractId]);
-    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
-
-    return array_map(static function (array $row): array {
-        return [
-            'id' => (int) $row['id'],
-            'contract_id' => (int) $row['contract_id'],
-            'version_number' => (int) $row['version_number'],
+    foreach ($cursor as $doc) {
+        $row = docToArray($doc);
+        $rows[] = [
+            'id' => (int) ($row['legacy_id'] ?? 0),
+            'contract_id' => (int) ($row['contract_id'] ?? 0),
+            'version_number' => (int) ($row['version_number'] ?? 0),
             'previous_contract_id' => contract_nullable_int($row['previous_contract_id'] ?? null),
-            'document_url' => $row['document_url'],
-            'change_summary' => $row['change_summary'],
+            'document_url' => $row['document_url'] ?? null,
+            'change_summary' => $row['change_summary'] ?? null,
             'created_by' => contract_nullable_int($row['created_by'] ?? null),
-            'created_at' => $row['created_at'],
+            'created_at' => normalize_bson($row['created_at'] ?? null),
         ];
-    }, $rows);
+    }
+
+    return $rows;
 }
 
 /**
  * @return array<int,array<string,mixed>>
  */
-function contract_audit(PDO $conn, int $contractId): array
+function contract_audit($conn, int $contractId): array
 {
-    $stmt = $conn->prepare(
-        "SELECT a.id, a.actor_user_id, a.actor_email, a.action, a.entity_type,
-                a.entity_id, a.outcome, a.meta, a.created_at,
-                u.full_name AS actor_name
-         FROM audit_logs a
-         LEFT JOIN users u ON a.actor_user_id = u.id
-         WHERE a.entity_type = 'contract' AND a.entity_id = :id
-         ORDER BY a.id DESC
-         LIMIT 100"
-    );
-    $stmt->execute([':id' => $contractId]);
-    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
-
     $events = [];
-    foreach ($rows as $row) {
-        $meta = $row['meta'];
+    $usersCol = getCollection('users');
+    $cursor = getCollection('audit_logs')->find(
+        ['entity_type' => 'contract', 'entity_id' => $contractId],
+        ['sort' => ['legacy_id' => -1], 'limit' => 100]
+    );
+    foreach ($cursor as $doc) {
+        $row = docToArray($doc);
+        $meta = $row['meta'] ?? null;
         if (is_string($meta) && $meta !== '') {
             $decoded = json_decode($meta, true);
             if (json_last_error() === JSON_ERROR_NONE) {
                 $meta = $decoded;
             }
         }
+        $account = !empty($row['actor_user_id']) ? $usersCol->findOne(['legacy_id' => (int) $row['actor_user_id']]) : null;
         $events[] = [
-            'id' => (int) $row['id'],
+            'id' => (int) ($row['legacy_id'] ?? 0),
             'actor_user_id' => contract_nullable_int($row['actor_user_id'] ?? null),
-            'actor_email' => $row['actor_email'],
-            'actor_name' => $row['actor_name'],
-            'action' => (string) $row['action'],
-            'entity_type' => $row['entity_type'],
+            'actor_email' => $row['actor_email'] ?? null,
+            'actor_name' => $account['full_name'] ?? null,
+            'action' => (string) ($row['action'] ?? ''),
+            'entity_type' => $row['entity_type'] ?? null,
             'entity_id' => contract_nullable_int($row['entity_id'] ?? null),
-            'outcome' => (string) $row['outcome'],
+            'outcome' => (string) ($row['outcome'] ?? ''),
             'meta' => $meta,
-            'created_at' => $row['created_at'],
+            'created_at' => normalize_bson($row['created_at'] ?? null),
         ];
     }
 
@@ -468,7 +457,7 @@ function contract_audit(PDO $conn, int $contractId): array
  *
  * @param array<string,mixed> $values
  */
-function contract_insert(PDO $conn, array $values): int
+function contract_insert($conn, array $values): int
 {
     $allowed = [
         'contract_reference', 'landlord_id', 'tenant_id', 'unit_id', 'template_id',
@@ -478,23 +467,16 @@ function contract_insert(PDO $conn, array $values): int
         'escalation_date', 'notice_period', 'lease_duration', 'payload', 'created_by',
     ];
 
-    $columns = [];
-    $marks = [];
-    $params = [];
+    $doc = ['status' => 'draft'];
     foreach ($allowed as $column) {
-        if (!array_key_exists($column, $values)) {
-            continue;
+        if (array_key_exists($column, $values)) {
+            $doc[$column] = $values[$column];
         }
-        $columns[] = $column;
-        $marks[] = ':' . $column;
-        $params[':' . $column] = $values[$column];
     }
 
-    $sql = 'INSERT INTO lease_contracts (' . implode(', ', $columns) . ') VALUES (' . implode(', ', $marks) . ')';
-    $stmt = $conn->prepare($sql);
-    $stmt->execute($params);
+    $insert = db_insert('lease_contracts', $doc);
 
-    return (int) $conn->lastInsertId();
+    return (int) $insert['id'];
 }
 
 /**
@@ -504,25 +486,28 @@ function contract_insert(PDO $conn, array $values): int
  *
  * @param array<string,mixed> $row
  */
-function contract_apply_activation(PDO $conn, array $row): void
+function contract_apply_activation($conn, array $row): void
 {
     if (getenv('CONTRACTS_SKIP_TENANCY_SYNC') === '1') {
         return;
     }
 
-    $conn->prepare(
-        "UPDATE tenants
-         SET status = 'active', lease_start = :start, lease_end = :end,
-             monthly_rent = :rent, deposit = :deposit
-         WHERE id = :tenant_id"
-    )->execute([
-        ':start' => $row['commencement_date'],
-        ':end' => $row['termination_date'],
-        ':rent' => $row['monthly_rent'],
-        ':deposit' => $row['deposit_amount'],
-        ':tenant_id' => (int) $row['tenant_id'],
-    ]);
+    $now = new DateTime();
 
-    $conn->prepare("UPDATE units SET status = 'Occupied' WHERE id = :unit_id AND archived_at IS NULL")
-        ->execute([':unit_id' => (int) $row['unit_id']]);
+    getCollection('tenants')->updateOne(
+        ['legacy_id' => (int) ($row['tenant_id'] ?? 0)],
+        ['$set' => [
+            'status' => 'active',
+            'lease_start' => $row['commencement_date'] ?? null,
+            'lease_end' => $row['termination_date'] ?? null,
+            'monthly_rent' => $row['monthly_rent'] ?? 0,
+            'deposit' => $row['deposit_amount'] ?? 0,
+            'updated_at' => $now,
+        ]]
+    );
+
+    getCollection('units')->updateOne(
+        ['legacy_id' => (int) ($row['unit_id'] ?? 0), 'archived_at' => null],
+        ['$set' => ['status' => 'Occupied', 'updated_at' => $now]]
+    );
 }

@@ -1,14 +1,13 @@
 <?php
 // api/buildings.php
 //
-// Optional building/block layer inside a company-owned property. Properties
-// can still hold units directly; buildings add structure for larger sites.
+// Optional building/block layer inside a company-owned property.
 
-require_once '../config/db.php';
-require_once '../config/security.php';
-require_once '../config/audit.php';
-require_once '../config/permissions.php';
-require_once '../middleware/check_role.php';
+require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../config/security.php';
+require_once __DIR__ . '/../config/audit.php';
+require_once __DIR__ . '/../config/permissions.php';
+require_once __DIR__ . '/../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -23,21 +22,32 @@ if ($method === 'GET') {
 
     $propertyId = filter_var($_GET['property_id'] ?? null, FILTER_VALIDATE_INT);
 
-    $sql = "SELECT b.*, p.name AS property_name,
-                   (SELECT COUNT(*) FROM units u WHERE u.building_id = b.id AND u.archived_at IS NULL) AS unit_count
-            FROM buildings b
-            JOIN properties p ON b.property_id = p.id";
-    $params = [];
+    $buildingsCol = getCollection('buildings');
+    $propertiesCol = getCollection('properties');
+    $unitsCol = getCollection('units');
 
+    $filter = [];
     if ($propertyId !== false && $propertyId !== null && $propertyId > 0) {
-        $sql .= ' WHERE b.property_id = :property_id';
-        $params[':property_id'] = $propertyId;
+        $filter['property_id'] = $propertyId;
     }
-    $sql .= ' ORDER BY b.name ASC';
 
-    $stmt = $conn->prepare($sql);
-    $stmt->execute($params);
-    echo json_encode($stmt->fetchAll(PDO::FETCH_ASSOC));
+    $rows = [];
+    foreach ($buildingsCol->find($filter, ['sort' => ['name' => 1]]) as $b) {
+        $b = docToArray($b);
+        $property = $propertiesCol->findOne(['legacy_id' => (int) ($b['property_id'] ?? 0)]);
+        $unitCount = (int) $unitsCol->countDocuments(['building_id' => (int) ($b['legacy_id'] ?? 0), 'archived_at' => null]);
+        $rows[] = [
+            'id' => (int) ($b['legacy_id'] ?? 0),
+            'property_id' => (int) ($b['property_id'] ?? 0),
+            'property_name' => $property ? ($property['name'] ?? '') : '',
+            'name' => $b['name'] ?? '',
+            'address' => $b['address'] ?? null,
+            'unit_count' => $unitCount,
+            '_id' => (string) ($b['_id'] ?? ''),
+        ];
+    }
+
+    json_out($rows);
     exit();
 }
 
@@ -57,31 +67,25 @@ if ($method === 'POST') {
         security_json_response(400, ['message' => 'A property and building name are required.']);
     }
 
-    $propertyCheck = $conn->prepare(
-        'SELECT id FROM properties WHERE id = :id AND archived_at IS NULL LIMIT 1'
-    );
-    $propertyCheck->execute([':id' => $propertyId]);
-    if ($propertyCheck->fetchColumn() === false) {
+    $propertiesCol = getCollection('properties');
+    $property = $propertiesCol->findOne(['legacy_id' => $propertyId, 'archived_at' => null]);
+    if (!$property) {
         security_json_response(404, ['message' => 'Property not found or archived.']);
     }
 
-    $insert = $conn->prepare(
-        'INSERT INTO buildings (property_id, name, address) VALUES (:property_id, :name, :address)'
-    );
-    $insert->execute([
-        ':property_id' => $propertyId,
-        ':name' => $name,
-        ':address' => $address !== '' ? $address : null,
+    $insert = db_insert('buildings', [
+        'property_id' => (int) $propertyId,
+        'name' => $name,
+        'address' => $address !== '' ? $address : null,
     ]);
-    $buildingId = (int) $conn->lastInsertId();
 
-    audit_log($conn, (int) $user->user_id, 'building.created', [
+    audit_log((int) $user->user_id, 'building.created', [
         'entity_type' => 'building',
-        'entity_id' => $buildingId,
+        'entity_id' => $insert['id'],
         'meta' => ['property_id' => (int) $propertyId],
     ]);
 
-    security_json_response(201, ['message' => 'Building created successfully.', 'id' => $buildingId]);
+    security_json_response(201, ['message' => 'Building created successfully.', 'id' => $insert['id']]);
 }
 
 if ($method === 'PATCH') {
@@ -98,38 +102,25 @@ if ($method === 'PATCH') {
     }
 
     $fields = [];
-    $params = [':id' => $buildingId];
-
     if (isset($data->name)) {
         $name = security_clean_text($data->name, 150);
         if ($name === '') {
             security_json_response(400, ['message' => 'Building name cannot be empty.']);
         }
-        $fields[] = 'name = :name';
-        $params[':name'] = $name;
+        $fields['name'] = $name;
     }
     if (isset($data->address)) {
-        $fields[] = 'address = :address';
         $address = security_clean_text($data->address, 255);
-        $params[':address'] = $address !== '' ? $address : null;
+        $fields['address'] = $address !== '' ? $address : null;
     }
 
     if ($fields === []) {
         security_json_response(400, ['message' => 'Nothing to update.']);
     }
 
-    $stmt = $conn->prepare('UPDATE buildings SET ' . implode(', ', $fields) . ' WHERE id = :id');
-    $stmt->execute($params);
+    db_update('buildings', $buildingId, $fields);
 
-    if ($stmt->rowCount() === 0) {
-        $check = $conn->prepare('SELECT id FROM buildings WHERE id = :id LIMIT 1');
-        $check->execute([':id' => $buildingId]);
-        if ($check->fetchColumn() === false) {
-            security_json_response(404, ['message' => 'Building not found.']);
-        }
-    }
-
-    audit_log($conn, (int) $user->user_id, 'building.updated', [
+    audit_log((int) $user->user_id, 'building.updated', [
         'entity_type' => 'building',
         'entity_id' => $buildingId,
     ]);

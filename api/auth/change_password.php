@@ -1,16 +1,15 @@
 <?php
-require_once '../../config/db.php';
-require_once '../../config/jwt.php';
-require_once '../../config/security.php';
-require_once '../../config/audit.php';
-require_once '../../config/sessions.php';
-require_once '../../middleware/check_role.php';
-require_once '../../vendor/autoload.php';
-
-use \Firebase\JWT\JWT;
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/jwt.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/audit.php';
+require_once __DIR__ . '/../../config/sessions.php';
+require_once __DIR__ . '/../../middleware/check_role.php';
+require_once __DIR__ . '/../../vendor/autoload.php';
 
 // Authenticate the user (requires a valid JWT token)
 $user = authenticate();
+$userId = (int) $user->user_id;
 
 $data = json_decode(file_get_contents("php://input"));
 
@@ -25,25 +24,25 @@ if ($policyError !== null) {
     security_json_response(400, ["message" => $policyError]);
 }
 
-$retryAfter = security_rate_limit_retry($conn, 'change_password', (string) $user->user_id);
+$retryAfter = security_rate_limit_retry('change_password', (string) $userId);
 if ($retryAfter > 0) {
     security_json_response(429, ["message" => "Too many attempts. Please try again later."], ["Retry-After" => (string) $retryAfter]);
 }
 
 try {
+    $usersCol = getCollection('users');
+
     // 1. Fetch the current user's password hash
-    $stmt = $conn->prepare("SELECT password_hash FROM users WHERE id = :user_id LIMIT 1");
-    $stmt->execute([':user_id' => $user->user_id]);
-    $userData = $stmt->fetch(PDO::FETCH_ASSOC);
+    $userData = $usersCol->findOne(['legacy_id' => $userId]);
 
     if (!$userData) {
         security_json_response(404, ["message" => "User not found."]);
     }
 
     // 2. Verify the current password
-    if (!password_verify($data->currentPassword, $userData['password_hash'])) {
-        security_rate_limit_hit($conn, 'change_password', (string) $user->user_id, 5, 900, 900);
-        audit_log($conn, (int) $user->user_id, 'auth.password.change_failed', [
+    if (!password_verify($data->currentPassword, (string) ($userData['password_hash'] ?? ''))) {
+        security_rate_limit_hit('change_password', (string) $userId, 5, 900, 900);
+        audit_log($userId, 'auth.password.change_failed', [
             'outcome' => 'failure',
             'meta' => ['reason' => 'incorrect_current_password'],
         ]);
@@ -53,46 +52,41 @@ try {
     // 3. Hash the new password and invalidate every other session.
     $newHash = security_hash_password($data->newPassword);
 
-    $conn->beginTransaction();
-
-    $update = $conn->prepare(
-        "UPDATE users SET password_hash = :hash, token_version = token_version + 1 WHERE id = :user_id"
+    $usersCol->updateOne(
+        ['legacy_id' => $userId],
+        [
+            '$set' => ['password_hash' => $newHash, 'updated_at' => new DateTime()],
+            '$inc' => ['token_version' => 1],
+        ]
     );
-    $update->execute([':hash' => $newHash, ':user_id' => $user->user_id]);
 
-    $versionStmt = $conn->prepare("SELECT token_version FROM users WHERE id = :user_id LIMIT 1");
-    $versionStmt->execute([':user_id' => $user->user_id]);
-    $newVersion = (int) $versionStmt->fetchColumn();
+    $updated = $usersCol->findOne(['legacy_id' => $userId]);
+    $newVersion = (int) ($updated['token_version'] ?? 0);
 
-    $conn->commit();
+    security_rate_limit_clear('change_password', (string) $userId);
 
-    security_rate_limit_clear($conn, 'change_password', (string) $user->user_id);
+    session_revoke_all_for_user($userId, 'password_changed');
 
-    session_revoke_all_for_user($conn, (int) $user->user_id, 'password_changed');
-
-    audit_log($conn, (int) $user->user_id, 'auth.password.changed', [
+    audit_log($userId, 'auth.password.changed', [
         'entity_type' => 'user',
-        'entity_id' => (int) $user->user_id,
+        'entity_id' => $userId,
         'meta' => ['sessions_invalidated' => true],
     ]);
 
     // Keep the current device signed in with a fresh token; every other
     // token (older version) is now rejected.
     $mint = jwt_mint_access_token([
-        'id' => (int) $user->user_id,
-        'role' => $user->role,
+        'id' => $userId,
+        'role' => $updated['role'] ?? $user->role,
         'token_version' => $newVersion,
     ]);
-    session_record($conn, $mint);
+    session_record($mint);
 
     security_json_response(200, [
         "message" => "Password updated successfully. Other sessions have been signed out.",
         "token" => $mint['token'],
     ]);
-} catch (Exception $e) {
-    if ($conn->inTransaction()) {
-        $conn->rollBack();
-    }
+} catch (Throwable $e) {
     error_log("Password change failed: " . $e->getMessage());
     security_json_response(500, ["message" => "Failed to update password. Please try again."]);
 }

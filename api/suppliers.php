@@ -1,9 +1,9 @@
 <?php
-require_once '../config/db.php';
-require_once '../config/security.php';
-require_once '../config/audit.php';
-require_once '../config/permissions.php';
-require_once '../middleware/check_role.php';
+require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../config/security.php';
+require_once __DIR__ . '/../config/audit.php';
+require_once __DIR__ . '/../config/permissions.php';
+require_once __DIR__ . '/../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -24,7 +24,7 @@ if ($method === 'GET') {
         $suppliers[] = docToArray($s);
     }
 
-    echo json_encode($suppliers);
+    json_out($suppliers);
     exit();
 }
 
@@ -50,7 +50,7 @@ if ($method === 'POST') {
             'entity_type' => 'supplier',
             'entity_id' => (string) $id,
         ]);
-        echo json_encode(["message" => "Supplier deleted."]);
+        json_out(["message" => "Supplier deleted."]);
         exit();
     }
 
@@ -88,7 +88,7 @@ if ($method === 'POST') {
         'entity_id' => (string) $supplierId,
     ]);
 
-    echo json_encode(["message" => "Supplier created."]);
+    json_out(["message" => "Supplier created."]);
 }
 
 security_json_response(405, ["message" => "Method not allowed."]);

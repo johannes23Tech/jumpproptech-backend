@@ -1,9 +1,9 @@
 <?php
-require_once '../config/db.php';
-require_once '../config/security.php';
-require_once '../config/audit.php';
-require_once '../config/permissions.php';
-require_once '../middleware/check_role.php';
+require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../config/security.php';
+require_once __DIR__ . '/../config/audit.php';
+require_once __DIR__ . '/../config/permissions.php';
+require_once __DIR__ . '/../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
@@ -16,120 +16,119 @@ if (!$isStaff && !$isTenant) {
 }
 
 if ($method === 'GET') {
-    // Staff without a tenant id get the company-wide tenant inbox.
+    // Staff without a tenant_id get the company-wide tenant inbox.
     if ($isStaff && !isset($_GET['tenant_id'])) {
         permission_require($actor, 'messages.view');
 
-        $stmt = $conn->query(
-            "SELECT t.id, t.name, u.unit_number 
-             FROM tenants t 
-             JOIN units u ON t.unit_id = u.id 
-             ORDER BY t.name ASC"
-        );
-        echo json_encode(["inbox" => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+        $tenantsCol = getCollection('tenants');
+        $unitsCol = getCollection('units');
+
+        $inbox = [];
+        foreach ($tenantsCol->find([], ['sort' => ['name' => 1]]) as $t) {
+            $t = docToArray($t);
+            $unit = null;
+            if (!empty($t['unit_id'])) {
+                $unit = $unitsCol->findOne(['legacy_id' => (int) $t['unit_id']]);
+            }
+            $inbox[] = [
+                'id' => (int) ($t['legacy_id'] ?? 0),
+                'name' => $t['name'] ?? '',
+                'unit_number' => $unit ? ($unit['unit_number'] ?? null) : null,
+            ];
+        }
+
+        json_out(["inbox" => $inbox]);
         exit();
     }
 
-    $tenant_id = 0;
-    $other_user_id = 0;
-    $chat_title = "";
+    $tenantId = 0;
+    $otherUserId = 0;
+    $chatTitle = "";
 
     if ($isTenant) {
-        $q = $conn->prepare(
-            "SELECT t.id, t.name as tenant_name, u.full_name as landlord_name, t.owner_id 
-             FROM tenants t 
-             JOIN users u ON t.owner_id = u.id 
-             WHERE t.user_id = :uid LIMIT 1"
-        );
-        $q->execute([':uid' => $user->user_id]);
-        $data = $q->fetch(PDO::FETCH_ASSOC);
-
-        if ($data) {
-            $tenant_id = (int) $data['id'];
-            $other_user_id = (int) $data['owner_id'];
-            $chat_title = "JUMP Support";
+        // The tenant's own thread: find the tenant linked to this user account.
+        $tenantsCol = getCollection('tenants');
+        $t = $tenantsCol->findOne(['user_id' => (string) $user->user_id]);
+        if ($t) {
+            $t = docToArray($t);
+            $tenantId = (int) ($t['legacy_id'] ?? 0);
+            $otherUserId = isset($t['owner_id']) ? (int) $t['owner_id'] : 0;
+            $chatTitle = "JUMP Support";
         }
     } else {
         permission_require($actor, 'messages.view');
 
-        $tenant_id = filter_var($_GET['tenant_id'] ?? 0, FILTER_VALIDATE_INT) ?: 0;
-        $q = $conn->prepare(
-            "SELECT t.user_id, t.name as tenant_name 
-             FROM tenants t 
-             WHERE t.id = :tid LIMIT 1"
-        );
-        $q->execute([':tid' => $tenant_id]);
-        $data = $q->fetch(PDO::FETCH_ASSOC);
-
-        if ($data) {
-            $other_user_id = (int) $data['user_id'];
-            $chat_title = (string) $data['tenant_name'];
+        $tenantId = filter_var($_GET['tenant_id'] ?? 0, FILTER_VALIDATE_INT) ?: 0;
+        $tenantsCol = getCollection('tenants');
+        $t = $tenantId > 0 ? $tenantsCol->findOne(['legacy_id' => $tenantId]) : null;
+        if ($t) {
+            $t = docToArray($t);
+            $otherUserId = isset($t['user_id']) ? (int) $t['user_id'] : 0;
+            $chatTitle = (string) ($t['name'] ?? '');
         }
     }
 
-    if (!$tenant_id) {
-        echo json_encode(["messages" => [], "my_id" => $user->user_id, "tenant_id" => 0, "other_id" => 0, "chat_title" => "No Chat Found"]);
+    if (!$tenantId) {
+        json_out(["messages" => [], "my_id" => (int) $user->user_id, "tenant_id" => 0, "other_id" => 0, "chat_title" => "No Chat Found"]);
         exit();
     }
 
     // A thread is only visible to its two participants.
-    $query = "SELECT * FROM messages 
-              WHERE tenant_id = :tid 
-              AND (sender_id = :uid_sender OR receiver_id = :uid_receiver)
-              ORDER BY created_at ASC";
-    $stmt = $conn->prepare($query);
-    $stmt->execute([
-        ':tid' => $tenant_id,
-        ':uid_sender' => $user->user_id,
-        ':uid_receiver' => $user->user_id,
-    ]);
+    $messagesCol = getCollection('messages');
+    $myId = (int) $user->user_id;
+    $cursor = $messagesCol->find([
+        'tenant_id' => $tenantId,
+        '$or' => [
+            ['sender_id' => $myId],
+            ['receiver_id' => $myId],
+        ],
+    ], ['sort' => ['created_at' => 1]]);
 
-    echo json_encode([
-        "messages" => $stmt->fetchAll(PDO::FETCH_ASSOC),
-        "my_id" => $user->user_id,
-        "tenant_id" => $tenant_id,
-        "other_id" => $other_user_id,
-        "chat_title" => $chat_title
+    $messages = [];
+    foreach ($cursor as $m) {
+        $messages[] = docToArray($m);
+    }
+
+    json_out([
+        "messages" => $messages,
+        "my_id" => $myId,
+        "tenant_id" => $tenantId,
+        "other_id" => $otherUserId,
+        "chat_title" => $chatTitle
     ]);
     exit();
 }
 
 if ($method === 'POST') {
-    $data = json_decode(file_get_contents("php://input"));
+    $data = json_decode(file_get_contents('php://input'));
+    if (!is_object($data)) {
+        security_json_response(400, ["message" => "Invalid request body."]);
+    }
 
-    if (empty($data->tenant_id) || empty($data->receiver_id) || empty($data->message)) {
+    $dataTenantId = isset($data->tenant_id) ? (int) $data->tenant_id : 0;
+    $dataReceiverId = isset($data->receiver_id) ? (int) $data->receiver_id : 0;
+
+    if ($dataTenantId < 1 || $dataReceiverId < 1 || !isset($data->message)) {
         security_json_response(400, ["message" => "Tenant, receiver and message are required."]);
     }
 
-    $dataTenantId = (int) $data->tenant_id;
-    $dataReceiverId = (int) $data->receiver_id;
-
     // Authorize the sender, the thread and the receiver together.
     if ($isTenant) {
-        $tStmt = $conn->prepare("SELECT id, owner_id FROM tenants WHERE user_id = :uid LIMIT 1");
-        $tStmt->execute([':uid' => $user->user_id]);
-        $tenant = $tStmt->fetch(PDO::FETCH_ASSOC);
-
-        if (!$tenant
-            || $dataTenantId !== (int) $tenant['id']
-            || $dataReceiverId !== (int) $tenant['owner_id']) {
+        $tenantsCol = getCollection('tenants');
+        $t = $tenantsCol->findOne(['user_id' => (string) $user->user_id]);
+        if (!$t || (int) $t['legacy_id'] !== $dataTenantId) {
+            security_json_response(403, ["message" => "Unauthorized."]);
+        }
+        $receiverId = isset($t['owner_id']) ? (int) $t['owner_id'] : $dataReceiverId;
+        if ($dataReceiverId !== $receiverId) {
             security_json_response(403, ["message" => "Unauthorized."]);
         }
     } else {
         permission_require($actor, 'messages.send');
 
-        // Company-wide staff may message any tenant, but the receiver must be
-        // that tenant's linked user account.
-        $tStmt = $conn->prepare(
-            "SELECT t.id, t.user_id
-             FROM tenants t
-             WHERE t.id = :tid
-             LIMIT 1"
-        );
-        $tStmt->execute([':tid' => $dataTenantId]);
-        $tenant = $tStmt->fetch(PDO::FETCH_ASSOC);
-
-        if (!$tenant || $dataReceiverId !== (int) $tenant['user_id']) {
+        $tenantsCol = getCollection('tenants');
+        $t = $tenantsCol->findOne(['legacy_id' => $dataTenantId]);
+        if (!$t || $dataReceiverId !== (int) $t['user_id']) {
             security_json_response(403, ["message" => "Unauthorized."]);
         }
     }
@@ -140,21 +139,22 @@ if ($method === 'POST') {
         security_json_response(400, ["message" => "Message is required."]);
     }
 
-    $query = "INSERT INTO messages (sender_id, receiver_id, tenant_id, message) VALUES (:sender, :receiver, :tid, :msg)";
-    $stmt = $conn->prepare($query);
-    $stmt->execute([
-        ':sender' => $user->user_id,
-        ':receiver' => $dataReceiverId,
-        ':tid' => $dataTenantId,
-        ':msg' => $message
+    $myId = (int) $user->user_id;
+    $messagesCol = getCollection('messages');
+    $result = $messagesCol->insertOne([
+        'sender_id' => $myId,
+        'receiver_id' => $dataReceiverId,
+        'tenant_id' => $dataTenantId,
+        'message' => $message,
+        'created_at' => new DateTime(),
     ]);
 
-    audit_log($conn, (int) $user->user_id, 'message.sent', [
+    audit_log($myId, 'message.sent', [
         'entity_type' => 'tenant',
         'entity_id' => $dataTenantId,
     ]);
 
-    echo json_encode(["message" => "Sent"]);
+    json_out(["message" => "Sent"]);
     exit();
 }
 

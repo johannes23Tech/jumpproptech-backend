@@ -1,8 +1,8 @@
 <?php
-require_once '../../config/db.php';
-require_once '../../config/security.php';
-require_once '../../config/audit.php';
-require_once '../../config/onboarding.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/audit.php';
+require_once __DIR__ . '/../../config/onboarding.php';
 
 $ip = security_client_ip();
 
@@ -14,14 +14,14 @@ if ($method !== 'GET') {
 
 $unitsCollection = getCollection('units');
 $propertiesCollection = getCollection('properties');
-$tokensCollection = getCollection('onboarding_tokens');
+$buildingsCollection = getCollection('buildings');
 
 // Rate limit public lookups
-$retry = security_rate_limit_retry($conn, 'public_unit_lookup', $ip);
+$retry = security_rate_limit_retry('public_unit_lookup', $ip);
 if ($retry > 0) {
     security_json_response(429, ['message' => 'Please wait before trying again.'], ['Retry-After' => (string) $retry]);
 }
-security_rate_limit_hit($conn, 'public_unit_lookup', $ip, 60, 3600, 900);
+security_rate_limit_hit('public_unit_lookup', $ip, 60, 3600, 900);
 
 $token = isset($_GET['token']) && is_string($_GET['token']) ? trim($_GET['token']) : '';
 
@@ -29,8 +29,8 @@ if ($token === '') {
     security_json_response(400, ['message' => 'A token is required.']);
 }
 
-// Find the active unit-scoped token
-$unit = onboarding_find_active_token_mongo($conn, $token);
+// Find the active unit-scoped token.
+$unit = onboarding_find_active_token(null, $token);
 
 if ($unit === null) {
     security_json_response(404, [
@@ -38,8 +38,8 @@ if ($unit === null) {
     ]);
 }
 
-// Fetch full unit details
-$unitDoc = $unitsCollection->findOne(['_id' => strToObjectId($unit['unit_id'])]);
+// Fetch full unit details.
+$unitDoc = $unitsCollection->findOne(['legacy_id' => (int) $unit['unit_id']]);
 if (!$unitDoc) {
     security_json_response(404, ['message' => 'Unit not found.']);
 }
@@ -51,44 +51,47 @@ if ((string) $unitDoc['status'] !== 'Vacant') {
     ]);
 }
 
-// Get property info
-$property = $propertiesCollection->findOne(['_id' => $unitDoc['property_id']]);
+// Property and building info.
+$property = $propertiesCollection->findOne(['legacy_id' => (int) ($unitDoc['property_id'] ?? 0)]);
 $propertyName = $property['name'] ?? '';
 $propertyAddress = $property['address'] ?? null;
 
-// Get building info if exists
 $buildingName = null;
 $buildingId = null;
-if (isset($unitDoc['building_id']) && $unitDoc['building_id'] instanceof \MongoDB\BSON\ObjectId) {
-    $building = $propertiesCollection->findOne(['_id' => $unitDoc['building_id']]);
+if (!empty($unitDoc['building_id'])) {
+    $building = $buildingsCollection->findOne(['legacy_id' => (int) $unitDoc['building_id']]);
     if ($building) {
         $buildingName = $building['name'] ?? null;
-        $buildingId = (string) $unitDoc['building_id'];
+        $buildingId = (int) $unitDoc['building_id'];
     }
 }
 
-// Get photos if collection exists
+// Optional photos.
 $photos = [];
 try {
     $photosCollection = getCollection('unit_photos');
-    $photoCursor = $photosCollection->find(['unit_id' => $unitDoc['_id']])->sort(['is_available' => -1, '_id' => 1])->limit(10);
+    $photoCursor = $photosCollection->find(
+        ['unit_id' => (int) ($unitDoc['legacy_id'] ?? 0)],
+        ['sort' => ['is_available' => -1, 'legacy_id' => 1], 'limit' => 10]
+    );
     foreach ($photoCursor as $photo) {
+        $photo = docToArray($photo);
         $photos[] = [
-            'id' => (string) $photo['_id'],
+            'id' => (int) ($photo['legacy_id'] ?? 0),
             'photo_url' => $photo['photo_url'] ?? '',
             'caption' => $photo['caption'] ?? null,
             'is_primary' => (int) ($photo['is_primary'] ?? 0),
         ];
     }
 } catch (Throwable $e) {
-    // Table may not exist - photos are optional
+    // Photos are optional.
 }
 
-echo json_encode([
+json_out([
     'unit' => [
-        'id' => (string) $unitDoc['_id'],
+        'id' => (int) ($unitDoc['legacy_id'] ?? 0),
         'unit_number' => $unitDoc['unit_number'],
-        'property_id' => (string) $unitDoc['property_id'],
+        'property_id' => (int) ($unitDoc['property_id'] ?? 0),
         'property_name' => $propertyName,
         'property_address' => $propertyAddress,
         'building_id' => $buildingId,
@@ -98,13 +101,6 @@ echo json_encode([
         'prepaid_meter_number' => $unitDoc['prepaid_meter_number'] ?? null,
         'status' => $unitDoc['status'] ?? 'Vacant',
     ],
-    'photos' => array_map(function (array $photo) {
-        return [
-            'id' => $photo['id'],
-            'photo_url' => $photo['photo_url'],
-            'caption' => $photo['caption'],
-            'is_primary' => (int) $photo['is_primary'],
-        ];
-    }, $photos),
+    'photos' => $photos,
     'token' => $token,
 ]);

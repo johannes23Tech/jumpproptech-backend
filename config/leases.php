@@ -19,13 +19,18 @@ use MongoDB\BSON\ObjectId;
 function lease_current(int $tenantId): ?array
 {
     $leasesCol = getCollection('leases');
-    $lease = $leasesCol->findOne([
-        'tenant_id' => $tenantId,
-    ], [
-        'sort' => [('status' === 'active') ? 1 : -1, 'version' => -1],
-    ]);
-
-    return $lease ? docToArray($lease) : null;
+    $active = $leasesCol->findOne(
+        ['tenant_id' => $tenantId, 'status' => 'active'],
+        ['sort' => ['version' => -1]]
+    );
+    if ($active !== null) {
+        return docToArray($active);
+    }
+    $latest = $leasesCol->findOne(
+        ['tenant_id' => $tenantId],
+        ['sort' => ['version' => -1]]
+    );
+    return $latest ? docToArray($latest) : null;
 }
 
 /**
@@ -97,12 +102,7 @@ function lease_create_draft_mongo(
     $result = $leasesCol->insertOne($doc);
     $leaseId = (string) $result->getInsertedId();
 
-    $leasesCol->updateOne(
-        ['_id' => $result->getInsertedId()],
-        ['$set' => ['legacy_id' => (int) $result->getInsertedId()]]
-    ]);
-
-    return (int) $result->getInsertedId();
+    return (int) $leaseId;
 }
 
 /**
@@ -136,10 +136,10 @@ function deposit_summary(int $tenantId): array
         ['$match' => ['tenant_id' => $tenantId]],
         ['$group' => [
             '_id' => null,
-            'received' => ['$sum' => ['$cond' => ['$eq' => ['$type', 'received'], '$amount', 0]]],
-            'deductions' => ['$sum' => ['$cond' => ['$eq' => ['$type', 'deduction'], '$amount', 0]]],
-            'refunds' => ['$sum' => ['$cond' => ['$eq' => ['$type', 'refund'], '$amount', 0]]],
-            'adjustments' => ['$sum' => ['$cond' => ['$eq' => ['$type', 'adjustment'], '$amount', 0]]],
+            'received' => ['$sum' => ['$cond' => [['$eq' => ['$type', 'received']], '$amount', 0]]],
+            'deductions' => ['$sum' => ['$cond' => [['$eq' => ['$type', 'deduction']], '$amount', 0]]],
+            'refunds' => ['$sum' => ['$cond' => [['$eq' => ['$type', 'refund']], '$amount', 0]]],
+            'adjustments' => ['$sum' => ['$cond' => [['$eq' => ['$type', 'adjustment']], '$amount', 0]]],
         ]],
     ]);
 
