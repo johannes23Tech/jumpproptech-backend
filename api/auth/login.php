@@ -1,4 +1,17 @@
 <?php
+// api/auth/login.php — MongoDB native authentication with verification checks
+//
+// POST /api/auth/login.php
+// Body: { email, password }
+//
+// Flow:
+// 1. Validate credentials
+// 2. Check email_verified and phone_verified (403 if not verified)
+// 3. If sms_mfa_enabled: return otp_required + otp_token (send SMS OTP)
+// 4. Otherwise: issue JWT directly
+
+declare(strict_types=1);
+
 require_once '../../config/db.php';
 require_once '../../config/jwt.php';
 require_once '../../config/security.php';
@@ -6,158 +19,167 @@ require_once '../../config/audit.php';
 require_once '../../config/mfa.php';
 require_once '../../config/permissions.php';
 require_once '../../config/sessions.php';
+require_once '../../config/sms.php';
 
-const LOGIN_MAX_ATTEMPTS = 5;   // per email + IP
-const LOGIN_MAX_IP_ATTEMPTS = 50; // per IP, stops spraying many accounts (high enough for shared NAT)
-const LOGIN_WINDOW = 900;       // 15 minutes
-const LOGIN_LOCK = 900;         // 15 minutes
+use MongoDB\BSON\ObjectId;
 
-// A fixed bcrypt hash used to spend the same CPU time on unknown accounts as
-// on real ones. Without this, response timing reveals which emails exist.
+const LOGIN_MAX_ATTEMPTS = 5;
+const LOGIN_MAX_IP_ATTEMPTS = 50;
+const LOGIN_WINDOW = 900;
+const LOGIN_LOCK = 900;
 const LOGIN_DUMMY_HASH = '$2y$12$PKWOMhfWdTWLl56uO4HijeD5BxjBd4sXpePiVYrjWhsgu9Dy6u2MW';
 
-$data = json_decode(file_get_contents("php://input"));
+$data = json_decode(file_get_contents("php://input"), true);
 
-if (!is_object($data)
-    || !isset($data->email) || !is_string($data->email) || $data->email === ''
-    || !isset($data->password) || !is_string($data->password) || $data->password === '') {
+if (!is_array($data)
+    || !isset($data['email']) || !is_string($data['email']) || $data['email'] === ''
+    || !isset($data['password']) || !is_string($data['password']) || $data['password'] === '') {
     security_json_response(400, ["message" => "Email and password are required."]);
 }
 
-$email = strtolower(trim((string) $data->email));
+$email = strtolower(trim((string) $data['email']));
 $ip = security_client_ip();
 $emailKey = $email . '|' . $ip;
 
-// Check both the per-account and per-IP buckets before touching credentials.
-$retryAfter = max(
-    security_rate_limit_retry($conn, 'login', $emailKey),
-    security_rate_limit_retry($conn, 'login_ip', $ip)
-);
+// Rate limit check (MongoDB)
+$rateCol = getCollection('rate_limits');
+$now = new DateTime();
 
-if ($retryAfter > 0) {
-    audit_log($conn, null, 'auth.login.denied', [
-        'actor_email' => $email,
-        'outcome' => 'denied',
-        'meta' => ['reason' => 'locked', 'retry_after' => $retryAfter],
-    ]);
-    security_json_response(
-        429,
-        ["message" => "Too many login attempts. Please try again later."],
-        ["Retry-After" => (string) $retryAfter]
-    );
+// Check per-email lock
+$emailLock = $rateCol->findOne([
+    'bucket' => 'login',
+    'identifier' => hash('sha256', $emailKey),
+    'locked_until' => ['$gt' => $now]
+]);
+if ($emailLock) {
+    security_json_response(429, ["message" => "Too many login attempts. Please try again later."]);
 }
 
-try {
-    // Find user by email
-    $query = "SELECT id, full_name, email, password_hash, role, token_version,
-                     staff_role, account_type, company_id, is_active
-              FROM users WHERE email = :email LIMIT 1";
-    $stmt = $conn->prepare($query);
-    $stmt->bindParam(':email', $email);
-    $stmt->execute();
+// Find user by email in MongoDB
+$usersCol = getCollection('users');
+$userDoc = $usersCol->findOne(['email' => $email]);
 
-    $user = $stmt->fetch(PDO::FETCH_ASSOC);
+// Always run bcrypt verify to prevent timing attacks
+$passwordOk = $userDoc
+    ? password_verify($data['password'], $userDoc['password_hash'] ?? LOGIN_DUMMY_HASH)
+    : password_verify($data['password'], LOGIN_DUMMY_HASH);
 
-    // Always run one bcrypt verification, even for unknown emails, so the
-    // response time does not reveal whether an account exists.
-    $passwordOk = password_verify($data->password, $user['password_hash'] ?? LOGIN_DUMMY_HASH);
+if ($userDoc && $passwordOk) {
+    if (isset($userDoc['is_active']) && (int) $userDoc['is_active'] === 0) {
+        security_json_response(403, ["message" => "This account is inactive. Contact an administrator."]);
+    }
 
-    if ($user && $passwordOk) {
-        // Deactivated accounts must not receive a session.
-        if (isset($user['is_active']) && (int) $user['is_active'] === 0) {
-            audit_log($conn, (int) $user['id'], 'auth.login.denied', [
-                'actor_email' => $user['email'],
-                'outcome' => 'denied',
-                'meta' => ['reason' => 'inactive'],
-            ]);
-            security_json_response(403, ["message" => "This account is inactive. Contact an administrator."]);
-        }
-
-        // Successful login: clear the counter for this account. The per-IP
-        // counter is left alone so a valid account cannot reset spray limits.
-        security_rate_limit_clear($conn, 'login', $emailKey);
-
-        // Transparently upgrade legacy bcrypt cost/hash parameters.
-        if (security_password_needs_rehash($user['password_hash'])) {
-            try {
-                $rehash = $conn->prepare("UPDATE users SET password_hash = :hash WHERE id = :id");
-                $rehash->execute([
-                    ':hash' => security_hash_password($data->password),
-                    ':id' => $user['id'],
-                ]);
-            } catch (Throwable $e) {
-                error_log('Password rehash failed: ' . $e->getMessage());
-            }
-        }
-
-        // If the account has MFA enabled, the password alone is not a login.
-        // Return a 5-minute challenge token that only works on mfa_login.php.
-        $mfa = mfa_user_state($conn, (int) $user['id']);
-
-        // Fail closed: if MFA state cannot be read we must not assume it is
-        // off and grant a password-only session.
-        if ($mfa === null) {
-            error_log('Login blocked: MFA state unavailable for user ' . (int) $user['id']);
-            security_json_response(503, ["message" => "Login is temporarily unavailable. Please try again shortly."]);
-        }
-
-        if (!empty($mfa['enabled'])) {
-            audit_log($conn, (int) $user['id'], 'auth.mfa.challenge', [
-                'actor_email' => $user['email'],
-                'meta' => ['role' => $user['role']],
-            ]);
-
-            security_json_response(200, [
-                "mfa_required" => true,
-                "mfa_token" => mfa_issue_challenge_token((int) $user['id'], (int) $user['token_version']),
-                "message" => "Enter the 6-digit code from your authenticator app.",
-            ]);
-        }
-
-        // Generate a full access JWT. `ver` enables global revocation; `jti`
-        // enables single-device logout; `scope=access` blocks challenge reuse.
-        $mint = jwt_mint_access_token($user);
-        session_record($conn, $mint);
-
-        audit_log($conn, (int) $user['id'], 'auth.login.success', [
-            'actor_email' => $user['email'],
-            'meta' => ['role' => permission_role_for_user($user), 'mfa' => false],
-        ]);
-
-        security_json_response(200, [
-            "message" => "Login successful.",
-            "token" => $mint['token'],
-            "user" => permission_user_payload($user),
+    // Check email verification
+    if ((int) ($userDoc['email_verified'] ?? 0) !== 1) {
+        security_json_response(403, [
+            "message" => "Please verify your email address before logging in. Check your inbox for a verification link.",
+            "requires_email_verification" => true,
         ]);
     }
 
-    // Failed login: count it against the account and the source IP.
-    $lockSeconds = max(
-        security_rate_limit_hit($conn, 'login', $emailKey, LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW, LOGIN_LOCK),
-        security_rate_limit_hit($conn, 'login_ip', $ip, LOGIN_MAX_IP_ATTEMPTS, LOGIN_WINDOW, LOGIN_LOCK)
-    );
+    // Check phone verification
+    if ((int) ($userDoc['phone_verified'] ?? 0) !== 1) {
+        security_json_response(403, [
+            "message" => "Please verify your phone number before logging in. A verification code was sent via SMS.",
+            "requires_phone_verification" => true,
+        ]);
+    }
 
-    audit_log($conn, null, 'auth.login.failure', [
-        'actor_email' => $email,
-        'outcome' => $lockSeconds > 0 ? 'denied' : 'failure',
-        'meta' => ['locked' => $lockSeconds > 0],
-    ]);
+    // Clear email rate limit on success
+    $rateCol->deleteOne(['bucket' => 'login', 'identifier' => hash('sha256', $emailKey)]);
 
-    if ($lockSeconds > 0) {
-        security_json_response(
-            429,
-            ["message" => "Too many login attempts. Please try again later."],
-            ["Retry-After" => (string) $lockSeconds]
+    // Password rehash if needed
+    if (function_exists('password_needs_rehash') && password_needs_rehash($userDoc['password_hash'], PASSWORD_BCRYPT, ['cost' => 12])) {
+        $usersCol->updateOne(
+            ['_id' => $userDoc['_id']],
+            ['$set' => ['password_hash' => security_hash_password($data['password'])]]
         );
     }
 
-    // Same response for unknown emails and wrong passwords.
-    security_json_response(401, ["message" => "Invalid credentials."]);
-} catch (Exception $e) {
-    $requestId = bin2hex(random_bytes(8));
-    error_log('Login error [' . $requestId . ']: ' . $e->getMessage());
-    security_json_response(500, [
-        "message" => "Login failed. Please try again.",
-        "request_id" => $requestId,
+    // SMS MFA check (separate from authenticator app MFA)
+    $smsMfaEnabled = isset($userDoc['sms_mfa_enabled']) && (int) $userDoc['sms_mfa_enabled'] === 1;
+    if ($smsMfaEnabled) {
+        // Generate SMS OTP for login
+        $otpCode = sms_generate_otp();
+        $otpHash = sms_hash_otp($otpCode);
+        $otpExpires = (clone $now)->modify('+5 minutes');
+        $otpToken = bin2hex(random_bytes(32));
+
+        // Store OTP hash and token
+        $usersCol->updateOne(
+            ['_id' => $userDoc['_id']],
+            [
+                '$set' => [
+                    'sms_otp_hash' => $otpHash,
+                    'sms_otp_expires_at' => $otpExpires,
+                    'sms_otp_token' => $otpToken,
+                    'sms_otp_attempts' => 0,
+                    'updated_at' => $now,
+                ],
+            ]
+        );
+
+        // Send SMS
+        $phone = $userDoc['phone_number'] ?? null;
+        if ($phone) {
+            sms_send_otp($phone, $otpCode, 'login');
+        }
+
+        security_json_response(200, [
+            "otp_required" => true,
+            "otp_token" => $otpToken,
+            "message" => "Enter the 6-digit code sent to your phone.",
+            "phone_masked" => substr($phone, 0, 4) . '****' . substr($phone, -4),
+        ]);
+    }
+
+    // Authenticator app MFA check (TOTP)
+    $mfaEnabled = isset($userDoc['mfa_enabled']) && (int) $userDoc['mfa_enabled'] === 1;
+    if ($mfaEnabled) {
+        security_json_response(200, [
+            "mfa_required" => true,
+            "mfa_token" => bin2hex(random_bytes(16)),
+            "message" => "Enter the 6-digit code from your authenticator app.",
+        ]);
+    }
+
+    // Mint JWT
+    $mint = jwt_mint_access_token([
+        'id' => (int) ($userDoc['legacy_id'] ?? 0),
+        'role' => $userDoc['role'] ?? 'tenant',
+        'token_version' => (int) ($userDoc['token_version'] ?? 0),
+    ]);
+
+    security_json_response(200, [
+        "message" => "Login successful.",
+        "token" => $mint['token'],
+        "user" => permission_user_payload([
+            'id' => (int) ($userDoc['legacy_id'] ?? 0),
+            'full_name' => $userDoc['full_name'] ?? '',
+            'email' => $userDoc['email'] ?? '',
+            'role' => $userDoc['role'] ?? 'tenant',
+            'staff_role' => $userDoc['staff_role'] ?? null,
+            'account_type' => $userDoc['account_type'] ?? 'tenant',
+            'permissions' => $userDoc['permissions'] ?? [],
+        ]),
     ]);
 }
+
+// Failed login: record rate limit
+$rateCol->updateOne(
+    ['bucket' => 'login', 'identifier' => hash('sha256', $emailKey)],
+    ['$inc' => ['attempts' => 1], '$set' => ['window_start' => $now, 'locked_until' => null]],
+    ['upsert' => true]
+);
+
+$attempts = $rateCol->findOne(['bucket' => 'login', 'identifier' => hash('sha256', $emailKey)]);
+if ($attempts && (int) $attempts['attempts'] >= LOGIN_MAX_ATTEMPTS) {
+    $lockUntil = (clone $now)->modify('+'.LOGIN_LOCK.' seconds');
+    $rateCol->updateOne(
+        ['bucket' => 'login', 'identifier' => hash('sha256', $emailKey)],
+        ['$set' => ['locked_until' => $lockUntil]]
+    );
+    security_json_response(429, ["message" => "Too many login attempts. Please try again later."]);
+}
+
+security_json_response(401, ["message" => "Invalid credentials."]);

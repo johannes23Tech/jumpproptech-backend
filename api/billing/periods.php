@@ -1,28 +1,14 @@
 <?php
-// api/billing/periods.php
+// api/billing/periods.php — MongoDB native
 //
 // Server-side billing period list. Returns an ordered array of periods with
 // their access state and allowed actions, computed entirely server-side in
 // the canonical billing timezone (Africa/Johannesburg).
 //
-// The frontend MUST render from this response and MUST NOT compute period
-// state or "is this the current month" from the device clock.
-//
 // GET /api/billing/periods
 //   Query: ?tenant_id=<id>  (staff only; tenants see their own)
 //   Response:
-//     {
-//       "currentPeriodKey": "2026-07",
-//       "periods": [
-//         {
-//           "periodKey": "2026-06",
-//           "state": "PAST_VIEW | PAST_RESTRICTED | CURRENT | CURRENT_GRACE | LOCKED | HIDDEN",
-//           "actions": { "viewReceipt": bool, "payNow": bool, "unlockOn": "YYYY-MM-DD|null" },
-//           "summary": "Paid · receipt available" | null
-//         },
-//         ...
-//       ]
-//     }
+//     { "currentPeriodKey": "2026-07", "periods": [...] }
 
 declare(strict_types=1);
 
@@ -30,7 +16,6 @@ require_once '../config/db.php';
 require_once '../config/security.php';
 require_once '../config/audit.php';
 require_once '../config/permissions.php';
-require_once '../config/rent.php';
 require_once '../config/billing_period.php';
 require_once '../middleware/check_role.php';
 
@@ -53,10 +38,9 @@ if ($isStaff) {
     }
 } else {
     // Tenants see only their own periods.
-    $stmt = $conn->prepare('SELECT id FROM tenants WHERE user_id = :user_id ORDER BY id ASC LIMIT 1');
-    $stmt->execute([':user_id' => (int) $user->user_id]);
-    $id = $stmt->fetchColumn();
-    $targetTenantId = $id === false ? null : (int) $id;
+    $tenantsCol = getCollection('tenants');
+    $doc = $tenantsCol->findOne(['user_id' => (int) $user->user_id]);
+    $targetTenantId = $doc ? (int) ($doc['legacy_id'] ?? $doc['_id']) : null;
 }
 
 if ($targetTenantId === null) {
@@ -69,19 +53,16 @@ if ($isStaff && $targetTenantId !== null) {
 }
 
 // Fetch rent records for the tenant, indexed by period key.
+$rentCol = getCollection('rent_records');
+$cursor = $rentCol->find(['tenant_id' => $targetTenantId])->sort(['month_for' => 1]);
+
 $invoices = [];
-$stmt = $conn->prepare(
-    "SELECT r.id, r.tenant_id, r.unit_id, r.lease_id, r.month_for, r.due_date,
-            r.amount, r.status, r.payment_method, r.paid_date, r.receipt_number
-     FROM rent_records r
-     WHERE r.tenant_id = :tenant_id
-     ORDER BY r.month_for ASC"
-);
-$stmt->execute([':tenant_id' => $targetTenantId]);
-foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $record) {
-    $periodKey = date('Y-m', strtotime((string) $record['month_for']));
-    // Keep the most recent record per period (there should only be one).
-    $invoices[$periodKey] = $record;
+foreach ($cursor as $record) {
+    $record = docToArray($record);
+    $periodKey = isset($record['month_for']) ? substr((string) $record['month_for'], 0, 7) : null;
+    if ($periodKey !== null) {
+        $invoices[$periodKey] = $record;
+    }
 }
 
 // Build the period list server-side.

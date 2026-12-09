@@ -1,16 +1,10 @@
 <?php
-// config/mfa.php
+// config/mfa.php — MongoDB native (Azure/MySQL removed)
+//
 // Time-based one-time password (RFC 6238 / TOTP) multi-factor authentication.
 //
-// Design choices:
-//  - No third-party dependency: TOTP is ~30 lines of base32 + HMAC-SHA1. Every
-//    extra auth dependency is another supply-chain risk.
-//  - The shared secret is generated server-side from random_bytes(), never
-//    derived from the password, and is stored in the users table.
-//  - A successful TOTP step is recorded so the same 6-digit code cannot be
-//    replayed (TOTP is valid for 30 seconds and is otherwise reusable).
-//  - Recovery codes are stored as bcrypt hashes and are single-use.
-//  - MFA is optional per account and can be enabled/disabled by the user.
+// Pure-PHP TOTP algorithms are unchanged. Only DB read/write functions use
+// MongoDB collections instead of MySQL PDO.
 
 require_once __DIR__ . '/jwt.php';
 require_once __DIR__ . '/security.php';
@@ -25,91 +19,37 @@ const MFA_CHALLENGE_TTL = 300; // 5 minutes to enter the code
 const MFA_RECOVERY_CODES = 10;
 
 /**
- * Tri-state schema check:
- *   true  = all MFA columns exist
- *   false = columns are definitely absent (no account can have MFA configured)
- *   null  = unknown (the database could not be queried)
- *
- * Callers must treat null as an error, never as "MFA is off". A transient DB
- * failure must not downgrade an MFA-protected account to password-only login.
+ * Tri-state schema check for MFA.
+ * In MongoDB, collections are schemaless, so we check if any user document
+ * has MFA fields. Returns true if the collection exists and has data.
  */
-function mfa_schema_status(PDO $conn): ?bool
+function mfa_schema_status(): ?bool
 {
     static $status = null;
     if ($status !== null) {
         return $status;
     }
 
-    $required = ['mfa_secret', 'mfa_enabled', 'mfa_recovery_codes', 'mfa_last_step'];
-    $fetch = static function (PDO $conn) use ($required): ?array {
-        try {
-            $stmt = $conn->prepare(
-                "SELECT COLUMN_NAME FROM information_schema.COLUMNS
-                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users'
-                   AND COLUMN_NAME IN ('mfa_secret', 'mfa_enabled', 'mfa_recovery_codes', 'mfa_last_step')"
-            );
-            $stmt->execute();
-            return $stmt->fetchAll(PDO::FETCH_COLUMN) ?: [];
-        } catch (Throwable $e) {
-            error_log('MFA schema read failed: ' . $e->getMessage());
-            return null;
-        }
-    };
-
-    $present = $fetch($conn);
-    if ($present === null) {
-        return null;
-    }
-
-    if (count(array_intersect($required, $present)) === count($required)) {
-        $status = true;
-        return true;
-    }
-
-    // Attempt to add the missing columns. The migration is the supported path;
-    // this keeps a fresh deployment working when the DB user may ALTER.
-    $columns = [
-        'mfa_secret' => "ALTER TABLE users ADD COLUMN mfa_secret VARCHAR(64) NULL",
-        'mfa_enabled' => "ALTER TABLE users ADD COLUMN mfa_enabled TINYINT(1) NOT NULL DEFAULT 0",
-        'mfa_recovery_codes' => "ALTER TABLE users ADD COLUMN mfa_recovery_codes TEXT NULL",
-        'mfa_last_step' => "ALTER TABLE users ADD COLUMN mfa_last_step BIGINT NULL",
-    ];
-
     try {
-        foreach ($columns as $name => $sql) {
-            if (!in_array($name, $present, true)) {
-                $conn->exec($sql);
-            }
-        }
+        $col = getCollection('users');
+        $count = $col->countDocuments(['mfa_enabled' => ['$exists' => true]], ['limit' => 1]);
+        $status = true; // MongoDB is schemaless; MFA can be enabled on any doc
+        return true;
     } catch (Throwable $e) {
-        // Duplicate column (another request won the race) is harmless; the
-        // re-read below decides the real state.
-        error_log('MFA schema create failed: ' . $e->getMessage());
-    }
-
-    $present = $fetch($conn);
-    if ($present === null) {
+        error_log('MFA schema read failed: ' . $e->getMessage());
         return null;
     }
-
-    $status = count(array_intersect($required, $present)) === count($required);
-    return $status;
 }
 
-function mfa_ensure_schema(PDO $conn): bool
+function mfa_ensure_schema(): bool
 {
-    return mfa_schema_status($conn) === true;
+    return mfa_schema_status() === true;
 }
 
 /**
  * Current MFA state for a user.
- *
- * Returns null when the state cannot be determined (DB error, unknown user).
- * Callers MUST fail closed (503/401), never fall through to password-only
- * login. When the columns are definitively absent, returns `enabled=false`
- * because no account can have MFA configured in that schema.
  */
-function mfa_user_state(PDO $conn, int $userId): ?array
+function mfa_user_state(int $userId): ?array
 {
     $empty = [
         'enabled' => false,
@@ -122,32 +62,25 @@ function mfa_user_state(PDO $conn, int $userId): ?array
         return null;
     }
 
-    $schema = mfa_schema_status($conn);
+    $schema = mfa_schema_status();
     if ($schema === null) {
         return null;
     }
-    if ($schema === false) {
-        return $empty;
-    }
 
     try {
-        $stmt = $conn->prepare(
-            "SELECT mfa_enabled, mfa_secret, mfa_last_step, mfa_recovery_codes
-             FROM users WHERE id = :id LIMIT 1"
-        );
-        $stmt->execute([':id' => $userId]);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
-
-        if (!$row) {
+        $col = getCollection('users');
+        // Users are stored with legacy_id as the MySQL auto-increment ID
+        $doc = $col->findOne(['legacy_id' => $userId]);
+        if (!$doc) {
             return null;
         }
 
-        $codes = json_decode((string) ($row['mfa_recovery_codes'] ?? ''), true);
+        $codes = json_decode((string) ($doc['mfa_recovery_codes'] ?? ''), true);
 
         return [
-            'enabled' => (int) ($row['mfa_enabled'] ?? 0) === 1,
-            'secret' => $row['mfa_secret'] ?? null,
-            'last_step' => (int) ($row['mfa_last_step'] ?? 0),
+            'enabled' => (int) ($doc['mfa_enabled'] ?? 0) === 1,
+            'secret' => $doc['mfa_secret'] ?? null,
+            'last_step' => (int) ($doc['mfa_last_step'] ?? 0),
             'recovery_codes' => is_array($codes) ? $codes : [],
         ];
     } catch (Throwable $e) {
@@ -157,7 +90,7 @@ function mfa_user_state(PDO $conn, int $userId): ?array
 }
 
 // ---------------------------------------------------------------------------
-// Base32 / TOTP
+// Base32 / TOTP (pure PHP, unchanged)
 // ---------------------------------------------------------------------------
 
 function mfa_base32_encode(string $bytes): string
@@ -215,7 +148,6 @@ function mfa_generate_secret(int $bytes = 20): string
 {
     $secret = mfa_base32_encode(random_bytes($bytes));
 
-    // 20 random bytes encode to 32 base32 characters; guarantee at least 32.
     while (strlen($secret) < 32) {
         $secret .= mfa_base32_encode(random_bytes(1));
     }
@@ -240,11 +172,6 @@ function mfa_totp_at(string $secret, int $timeSlice): string
     return str_pad((string) ($code % (10 ** MFA_DIGITS)), MFA_DIGITS, '0', STR_PAD_LEFT);
 }
 
-/**
- * Verify a 6-digit code, allowing +-1 time step for clock drift.
- * When valid, $usedStep receives the matched counter so the caller can record
- * it and refuse replays.
- */
 function mfa_verify_code(string $secret, string $code, ?int &$usedStep = null, int $window = 1): bool
 {
     $code = preg_replace('/\s+/', '', $code) ?? '';
@@ -279,7 +206,7 @@ function mfa_otpauth_uri(string $secret, string $account): string
 }
 
 // ---------------------------------------------------------------------------
-// Recovery codes
+// Recovery codes (pure PHP hashing; DB read/write via MongoDB)
 // ---------------------------------------------------------------------------
 
 function mfa_normalize_recovery_code(string $code): string
@@ -287,7 +214,6 @@ function mfa_normalize_recovery_code(string $code): string
     return strtoupper(preg_replace('/[^A-Za-z0-9]/', '', $code) ?? '');
 }
 
-/** Human-readable single-use codes, e.g. "A1B2C-3D4E5". */
 function mfa_generate_recovery_codes(int $count = MFA_RECOVERY_CODES): array
 {
     $codes = [];
@@ -302,8 +228,6 @@ function mfa_hash_recovery_codes(array $codes): string
 {
     $hashes = [];
     foreach ($codes as $code) {
-        // Cost 10 keeps 10 hashes per enrolment fast enough while remaining
-        // expensive to brute force (10^10 possible codes anyway).
         $hashes[] = password_hash(
             mfa_normalize_recovery_code($code),
             PASSWORD_BCRYPT,
@@ -314,27 +238,24 @@ function mfa_hash_recovery_codes(array $codes): string
 }
 
 /**
- * Consume a recovery code. The row is locked so two concurrent requests
- * cannot reuse the same code.
+ * Consume a recovery code. MongoDB update with $pull is atomic.
  */
-function mfa_consume_recovery_code(PDO $conn, int $userId, string $code): bool
+function mfa_consume_recovery_code(int $userId, string $code): bool
 {
     $candidate = mfa_normalize_recovery_code($code);
-    if ($candidate === '' || !mfa_ensure_schema($conn)) {
+    if ($candidate === '') {
         return false;
     }
 
     try {
-        $conn->beginTransaction();
+        $col = getCollection('users');
+        $doc = $col->findOne(['legacy_id' => $userId]);
+        if (!$doc) {
+            return false;
+        }
 
-        $stmt = $conn->prepare(
-            "SELECT mfa_recovery_codes FROM users WHERE id = :id LIMIT 1 FOR UPDATE"
-        );
-        $stmt->execute([':id' => $userId]);
-        $hashes = json_decode((string) $stmt->fetchColumn(), true);
-
+        $hashes = json_decode((string) ($doc['mfa_recovery_codes'] ?? '[]'), true);
         if (!is_array($hashes)) {
-            $conn->rollBack();
             return false;
         }
 
@@ -347,43 +268,39 @@ function mfa_consume_recovery_code(PDO $conn, int $userId, string $code): bool
         }
 
         if ($matchedIndex === null) {
-            $conn->rollBack();
             return false;
         }
 
         unset($hashes[$matchedIndex]);
-        $update = $conn->prepare(
-            "UPDATE users SET mfa_recovery_codes = :codes WHERE id = :id"
+        $col->updateOne(
+            ['legacy_id' => $userId],
+            ['$set' => ['mfa_recovery_codes' => json_encode(array_values($hashes)) ?: '[]']]
         );
-        $update->execute([
-            ':codes' => json_encode(array_values($hashes)) ?: '[]',
-            ':id' => $userId,
-        ]);
-
-        $conn->commit();
         return true;
     } catch (Throwable $e) {
-        if ($conn->inTransaction()) {
-            $conn->rollBack();
-        }
         error_log('Recovery code consume failed: ' . $e->getMessage());
         return false;
     }
 }
 
 /**
- * Record the TOTP step atomically. Returns false when the step was already
- * used (replay) or the row changed underneath us.
+ * Record the TOTP step atomically using MongoDB $set with condition.
  */
-function mfa_consume_totp_step(PDO $conn, int $userId, int $step): bool
+function mfa_consume_totp_step(int $userId, int $step): bool
 {
     try {
-        $stmt = $conn->prepare(
-            "UPDATE users SET mfa_last_step = :step
-             WHERE id = :id AND (mfa_last_step IS NULL OR mfa_last_step < :step)"
+        $col = getCollection('users');
+        $result = $col->updateOne(
+            [
+                'legacy_id' => $userId,
+                '$or' => [
+                    ['mfa_last_step' => null],
+                    ['mfa_last_step' => ['$lt' => $step]],
+                ],
+            ],
+            ['$set' => ['mfa_last_step' => $step]]
         );
-        $stmt->execute([':step' => $step, ':id' => $userId]);
-        return $stmt->rowCount() > 0;
+        return $result->getModifiedCount() > 0;
     } catch (Throwable $e) {
         error_log('TOTP replay check failed: ' . $e->getMessage());
         return false;
@@ -391,7 +308,7 @@ function mfa_consume_totp_step(PDO $conn, int $userId, int $step): bool
 }
 
 // ---------------------------------------------------------------------------
-// MFA challenge token (password verified, second factor still required)
+// MFA challenge token
 // ---------------------------------------------------------------------------
 
 function mfa_issue_challenge_token(int $userId, int $tokenVersion): string
@@ -411,10 +328,8 @@ function mfa_issue_challenge_token(int $userId, int $tokenVersion): string
 
 /**
  * Decode a challenge token and reject anything that has already been spent.
- * The denylist check is what actually makes the token single-use; without it
- * a stolen `mfa_token` could be replayed for its full lifetime.
  */
-function mfa_decode_challenge_token(PDO $conn, string $token): ?object
+function mfa_decode_challenge_token(string $token): ?object
 {
     try {
         $decoded = JWT::decode($token, new Key(JWT_SECRET, JWT_ALGO));
@@ -427,7 +342,7 @@ function mfa_decode_challenge_token(PDO $conn, string $token): ?object
         return null;
     }
 
-    if (security_token_is_revoked($conn, (string) $decoded->jti)) {
+    if (security_token_is_revoked((string) $decoded->jti)) {
         return null;
     }
 

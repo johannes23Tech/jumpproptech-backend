@@ -3,7 +3,7 @@
         "firebase/php-jwt": "^7.2",
         "phpmailer/phpmailer": "^7.1",
         "dompdf/dompdf": "^3.1",
-        "mongodb/mongodb": "^2.5",
-        "ext-mongodb": "^2.5"
+        "mongodb/mongodb": "^1.21",
+        "ext-mongodb": "^1.21"
     }
 }
