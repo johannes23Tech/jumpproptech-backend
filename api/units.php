@@ -131,7 +131,7 @@ if ($method === 'POST') {
 
     $unitId = $result->getInsertedId();
 
-    audit_log($conn, (int) $user->user_id, 'unit.created', [
+    audit_log((int) $user->user_id, 'unit.created', [
         'entity_type' => 'unit',
         'entity_id' => (string) $unitId,
         'meta' => ['property_id' => (string) $propertyId, 'building_id' => $buildingId ? (string) $buildingId : null],
@@ -226,7 +226,7 @@ if ($method === 'PATCH') {
 
     $unitsCollection->updateOne(['_id' => $unitId], ['$set' => $updateFields]);
 
-    audit_log($conn, (int) $user->user_id, 'unit.updated', [
+    audit_log((int) $user->user_id, 'unit.updated', [
         'entity_type' => 'unit',
         'entity_id' => (string) $unitId,
         'meta' => ['archived' => $data->archived ?? null],

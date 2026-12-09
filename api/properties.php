@@ -19,21 +19,34 @@ $method = $_SERVER['REQUEST_METHOD'];
 
 // --- GET: Fetch Properties ---
 // JUMP PROPTECH is a single-company portfolio. Every authorised staff member
-// sees the company register; the old per-landlord filter is retired.
+// sees the company register.
 if ($method === 'GET') {
     $includeArchived = isset($_GET['include_archived']) && (string) $_GET['include_archived'] === '1';
 
-    $sql = "SELECT properties.*,
-                   (SELECT COUNT(*) FROM units
-                     WHERE units.property_id = properties.id AND units.archived_at IS NULL) AS unit_count
-            FROM properties"
-        . ($includeArchived ? '' : ' WHERE properties.archived_at IS NULL')
-        . ' ORDER BY properties.created_at DESC';
+    $propertiesCol = getCollection('properties');
+    $unitsCol = getCollection('units');
 
-    $stmt = $conn->prepare($sql);
-    $stmt->execute();
+    $filter = [];
+    if (!$includeArchived) {
+        $filter['archived_at'] = null;
+    }
 
-    $properties = $stmt->fetchAll(PDO::FETCH_ASSOC);
+    $cursor = $propertiesCol->find($filter)->sort(['created_at' => -1]);
+    $properties = [];
+
+    foreach ($cursor as $prop) {
+        $prop = docToArray($prop);
+
+        // Count active units for this property
+        $unitCount = $unitsCol->countDocuments([
+            'property_id' => $prop['legacy_id'],
+            'archived_at' => null,
+        ]);
+
+        $prop['unit_count'] = (int) $unitCount;
+        $properties[] = $prop;
+    }
+
     echo json_encode($properties);
     exit();
 }
@@ -44,7 +57,6 @@ if ($method === 'POST') {
 
     $data = json_decode(file_get_contents("php://input"));
 
-    $landlordId = (int) $user->user_id; // historical creator reference
     $companyId = isset($user->company_id) && $user->company_id ? (int) $user->company_id : null;
 
     $name = is_object($data) && isset($data->name) && is_string($data->name)
@@ -64,11 +76,8 @@ if ($method === 'POST') {
     $propertyType = is_object($data) && isset($data->property_type) && is_string($data->property_type)
         ? trim($data->property_type) : '';
 
-    // property_type is an ENUM in the database; reject anything else before
-    // MySQL has a chance to coerce it to an empty string.
     $allowedTypes = ['Precast Structure', 'Backroom', 'Apartment Block', 'House'];
 
-    // Validate required fields with detailed feedback
     $validationErrors = [];
     if ($name === '') {
         $validationErrors[] = 'Name is required.';
@@ -76,11 +85,10 @@ if ($method === 'POST') {
     if ($address === '') {
         $validationErrors[] = 'Address is required.';
     }
-    // Allow case‑insensitive matching for property type
     $typeMatch = false;
     foreach ($allowedTypes as $type) {
         if (strcasecmp($propertyType, $type) === 0) {
-            $propertyType = $type; // normalize to canonical value
+            $propertyType = $type;
             $typeMatch = true;
             break;
         }
@@ -94,36 +102,31 @@ if ($method === 'POST') {
         ]);
     }
 
-    $query = "INSERT INTO properties
-                (landlord_id, company_id, name, address, city, province, suburb, postal_code, description, property_type)
-              VALUES
-                (:landlord_id, :company_id, :name, :address, :city, :province, :suburb, :postal_code, :description, :property_type)";
+    $doc = [
+        'landlord_id' => (int) $user->user_id,
+        'company_id' => $companyId,
+        'name' => $name,
+        'address' => $address !== '' ? $address : null,
+        'city' => $city !== '' ? $city : null,
+        'province' => $province !== '' ? $province : null,
+        'suburb' => $suburb !== '' ? $suburb : null,
+        'postal_code' => $postalCode !== '' ? $postalCode : null,
+        'description' => $description !== '' ? $description : null,
+        'property_type' => $propertyType,
+        'created_at' => new DateTime(),
+        'updated_at' => new DateTime(),
+    ];
 
-    $stmt = $conn->prepare($query);
-    if ($stmt->execute([
-        ':landlord_id' => $landlordId,
-        ':company_id' => $companyId,
-        ':name' => $name,
-        ':address' => $address,
-        ':city' => $city !== '' ? $city : null,
-        ':province' => $province !== '' ? $province : null,
-        ':suburb' => $suburb !== '' ? $suburb : null,
-        ':postal_code' => $postalCode !== '' ? $postalCode : null,
-        ':description' => $description !== '' ? $description : null,
-        ':property_type' => $propertyType,
-    ])) {
-        $propertyId = (int) $conn->lastInsertId();
+    $result = $propertiesCol->insertOne($doc);
+    $propertyId = (string) $result->getInsertedId();
 
-        audit_log($conn, (int) $user->user_id, 'property.created', [
-            'entity_type' => 'property',
-            'entity_id' => $propertyId,
-            'meta' => ['company_id' => $companyId],
-        ]);
+    audit_log((int) $user->user_id, 'property.created', [
+        'entity_type' => 'property',
+        'entity_id' => (int) $propertyId,
+        'meta' => ['company_id' => $companyId],
+    ]);
 
-        security_json_response(201, ["message" => "Property created successfully.", "id" => $propertyId]);
-    }
-
-    security_json_response(500, ["message" => "Failed to create property."]);
+    security_json_response(201, ["message" => "Property created successfully.", "id" => (int) $propertyId]);
 }
 
 // --- PATCH: update or archive a property ---
@@ -141,24 +144,24 @@ if ($method === 'PATCH') {
         security_json_response(400, ["message" => "A valid property id is required."]);
     }
 
-    $fields = [];
-    $params = [':id' => $propertyId];
+    $propertiesCol = getCollection('properties');
+    $propertiesCollection = $propertiesCol;
+
+    $updateSet = [];
 
     if (isset($data->name)) {
         $name = security_clean_text($data->name, 100);
         if ($name === '') {
             security_json_response(400, ["message" => "Property name cannot be empty."]);
         }
-        $fields[] = 'name = :name';
-        $params[':name'] = $name;
+        $updateSet['name'] = $name;
     }
     if (isset($data->address)) {
         $address = security_clean_text($data->address, 255);
         if ($address === '') {
             security_json_response(400, ["message" => "Property address cannot be empty."]);
         }
-        $fields[] = 'address = :address';
-        $params[':address'] = $address;
+        $updateSet['address'] = $address;
     }
     if (isset($data->property_type)) {
         $propertyType = is_string($data->property_type) ? trim($data->property_type) : '';
@@ -166,8 +169,7 @@ if ($method === 'PATCH') {
         if (!in_array($propertyType, $allowedTypes, true)) {
             security_json_response(400, ["message" => "Invalid property type."]);
         }
-        $fields[] = 'property_type = :property_type';
-        $params[':property_type'] = $propertyType;
+        $updateSet['property_type'] = $propertyType;
     }
     $optionalText = [
         'city' => 100,
@@ -177,30 +179,35 @@ if ($method === 'PATCH') {
         'description' => 2000,
     ];
     foreach ($optionalText as $field => $max) {
-        if (array_key_exists($field, (array) $data)) {
+        if (isset($data->$field)) {
             $value = is_string($data->$field) ? security_clean_text($data->$field, $max) : '';
-            $fields[] = "$field = :$field";
-            $params[":$field"] = $value !== '' ? $value : null;
+            $updateSet[$field] = $value !== '' ? $value : null;
         }
     }
     if (isset($data->archived)) {
-        $fields[] = $data->archived ? 'archived_at = NOW()' : 'archived_at = NULL';
+        if ($data->archived) {
+            $updateSet['archived_at'] = new DateTime();
+        } else {
+            $updateSet['archived_at'] = null;
+        }
     }
 
-    if ($fields === []) {
+    if (empty($updateSet)) {
         security_json_response(400, ["message" => "Nothing to update."]);
     }
 
-    $stmt = $conn->prepare('UPDATE properties SET ' . implode(', ', $fields) . ' WHERE id = :id');
-    $stmt->execute($params);
+    $updateSet['updated_at'] = new DateTime();
 
-    $check = $conn->prepare('SELECT id FROM properties WHERE id = :id LIMIT 1');
-    $check->execute([':id' => $propertyId]);
-    if ($check->fetchColumn() === false) {
+    $result = $propertiesCol->updateOne(
+        ['legacy_id' => $propertyId],
+        ['$set' => $updateSet]
+    );
+
+    if ($result->getMatchedCount() === 0) {
         security_json_response(404, ["message" => "Property not found."]);
     }
 
-    audit_log($conn, (int) $user->user_id, 'property.updated', [
+    audit_log((int) $user->user_id, 'property.updated', [
         'entity_type' => 'property',
         'entity_id' => $propertyId,
         'meta' => ['archived' => $data->archived ?? null],

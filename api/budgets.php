@@ -16,34 +16,47 @@ if (!permission_is_staff($actor)) {
 if ($method === 'GET') {
     permission_require($actor, 'budgets.view');
 
-    $stmt = $conn->query(
-        "SELECT b.*, p.name as property_name
-         FROM budgets b
-         JOIN properties p ON b.property_id = p.id
-         ORDER BY b.period_start DESC, b.id DESC"
-    );
-    $budgets = $stmt->fetchAll(PDO::FETCH_ASSOC);
+    $budgetsCol = getCollection('budgets');
+    $propertiesCol = getCollection('properties');
+    $expensesCol = getCollection('expenses');
 
-    // Spend counts only approved, non-reversed expenses inside the period.
-    $spend = $conn->prepare(
-        "SELECT COALESCE(SUM(amount), 0) FROM expenses
-         WHERE property_id = :property_id AND category = :category
-           AND approval_status = 'approved' AND reversed_at IS NULL
-           AND expense_date BETWEEN :period_start AND :period_end"
-    );
+    $cursor = $budgetsCol->find([], ['sort' => ['period_start' => -1, 'legacy_id' => -1]]);
+    $budgets = [];
 
-    foreach ($budgets as &$budget) {
-        $spend->execute([
-            ':property_id' => (int) $budget['property_id'],
-            ':category' => (string) $budget['category'],
-            ':period_start' => (string) $budget['period_start'],
-            ':period_end' => (string) $budget['period_end'],
+    foreach ($cursor as $budgetDoc) {
+        $budget = docToArray($budgetDoc);
+
+        $prop = $propertiesCol->findOne(['legacy_id' => $budget['property_id']]);
+        if ($prop) {
+            $prop = docToArray($prop);
+            $budget['property_name'] = $prop['name'] ?? '';
+        } else {
+            $budget['property_name'] = '';
+        }
+
+        // Calculate spend from approved, non-reversed expenses
+        $spend = $expensesCol->aggregate([
+            ['$match' => [
+                'property_id' => $budget['property_id'],
+                'category' => $budget['category'],
+                'approval_status' => 'approved',
+                'reversed_at' => null,
+                'period_start' => ['$gte' => $budget['period_start']],
+                'period_end' => ['$lte' => $budget['period_end']],
+            ]],
+            ['$group' => [
+                '_id' => null,
+                'total' => ['$sum' => '$amount'],
+            ]],
         ]);
-        $spent = (float) $spend->fetchColumn();
+        $spendDoc = $spend->current() ?: [];
+        $spent = (float) ($spendDoc['total'] ?? 0);
+
         $budget['spent'] = round($spent, 2);
         $budget['remaining'] = round((float) $budget['amount'] - $spent, 2);
+
+        $budgets[] = $budget;
     }
-    unset($budget);
 
     echo json_encode($budgets);
     exit();
@@ -59,20 +72,23 @@ if ($method === 'POST') {
 
     // Support delete action
     if (isset($data->action) && $data->action === 'delete') {
-        $id = filter_var($data->id ?? 0, FILTER_VALIDATE_INT);
-        if ($id === false || $id < 1) {
+        $id = strToObjectId($data->id ?? '');
+        if (!$id) {
             security_json_response(400, ["message" => "A valid budget id is required."]);
         }
-        $conn->prepare("DELETE FROM budgets WHERE id = :id")->execute([':id' => $id]);
-        audit_log($conn, (int) $user->user_id, 'budget.deleted', [
+
+        $budgetsCol = getCollection('budgets');
+        $budgetsCol->deleteOne(['_id' => $id]);
+
+        audit_log((int) $user->user_id, 'budget.deleted', [
             'entity_type' => 'budget',
-            'entity_id' => $id,
+            'entity_id' => (string) $id,
         ]);
         echo json_encode(["message" => "Budget deleted."]);
         exit();
     }
 
-    $propertyId = filter_var($data->property_id ?? 0, FILTER_VALIDATE_INT);
+    $propertyId = strToObjectId($data->property_id ?? '');
     $category = security_clean_text($data->category ?? '', 50);
     $amount = filter_var($data->amount ?? null, FILTER_VALIDATE_FLOAT);
     $periodStart = trim((string) ($data->period_start ?? ''));
@@ -81,8 +97,7 @@ if ($method === 'POST') {
     $start = DateTime::createFromFormat('Y-m-d', $periodStart);
     $end = DateTime::createFromFormat('Y-m-d', $periodEnd);
 
-    if (!$propertyId || $propertyId < 1
-        || $category === ''
+    if (!$propertyId || $category === ''
         || $amount === false || $amount < 0
         || !$start || $start->format('Y-m-d') !== $periodStart
         || !$end || $end->format('Y-m-d') !== $periodEnd
@@ -90,28 +105,30 @@ if ($method === 'POST') {
         security_json_response(400, ["message" => "A valid property, category, amount and date range are required."]);
     }
 
-    $check = $conn->prepare("SELECT id FROM properties WHERE id = :pid LIMIT 1");
-    $check->execute([':pid' => $propertyId]);
-    if (!$check->fetchColumn()) {
+    $propertiesCol = getCollection('properties');
+    if (!$propertiesCol->findOne(['_id' => $propertyId])) {
         security_json_response(404, ["message" => "Property not found."]);
     }
 
-    $conn->prepare(
-        "INSERT INTO budgets (property_id, category, amount, period_start, period_end, created_by)
-         VALUES (:property_id, :category, :amount, :period_start, :period_end, :created_by)"
-    )->execute([
-        ':property_id' => $propertyId,
-        ':category' => $category,
-        ':amount' => $amount,
-        ':period_start' => $periodStart,
-        ':period_end' => $periodEnd,
-        ':created_by' => (int) $user->user_id
+    $budgetsCol = getCollection('budgets');
+    $budgetsCol->insertOne([
+        'legacy_id' => null,
+        'property_id' => $propertyId,
+        'category' => $category,
+        'amount' => $amount,
+        'period_start' => $periodStart,
+        'period_end' => $periodEnd,
+        'created_by' => (int) $user->user_id,
+        'created_at' => new DateTime(),
+        'updated_at' => new DateTime(),
     ]);
 
-    audit_log($conn, (int) $user->user_id, 'budget.created', [
+    $budgetId = (string) $budgetsCol->getInsertedId() ?? '0';
+
+    audit_log((int) $user->user_id, 'budget.created', [
         'entity_type' => 'budget',
-        'entity_id' => (int) $conn->lastInsertId(),
-        'meta' => ['property_id' => $propertyId, 'amount' => $amount],
+        'entity_id' => (int) $budgetId,
+        'meta' => ['property_id' => (string) $propertyId, 'amount' => $amount],
     ]);
 
     security_json_response(200, ["message" => "Budget saved."]);

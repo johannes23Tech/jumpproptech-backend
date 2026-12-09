@@ -1,18 +1,4 @@
 <?php
-// api/rent.php
-//
-// Rent obligations and the cash/EFT payment state machine.
-//
-// GET  list rent records / arrears (permission: payments.view; tenants see
-//      only their own records)
-// POST action-driven:
-//   record_cash  (payments.record_cash)   cash received, issues receipt
-//   submit_eft   (tenant own, or payments.verify_eft) upload EFT proof
-//   verify_eft   (payments.verify_eft)    proof verified, issues receipt
-//   reject_eft   (payments.verify_eft)    proof rejected with a reason
-//   reverse      (payments.reverse)       reverses a verified payment
-//   generate     (payments.reconcile)     regenerates obligations from lease
-
 require_once '../config/db.php';
 require_once '../config/security.php';
 require_once '../config/audit.php';
@@ -22,14 +8,14 @@ require_once '../config/leases.php';
 require_once '../middleware/check_role.php';
 require_once '../middleware/billing_period_guard.php';
 
+use MongoDB\BSON\ObjectId;
+
 $user = authenticate();
 $actor = (array) $user;
 $method = $_SERVER['REQUEST_METHOD'];
 $isStaff = permission_is_staff($actor);
 
-// Resolve the billing period for period-scoped access. The period key is
-// validated and its access state computed server-side; the client never
-// decides access.
+// Resolve the billing period for period-scoped access.
 $billingPeriod = null;
 $billingPeriodState = null;
 if ($method === 'GET') {
@@ -66,207 +52,116 @@ if ($method === 'GET') {
 /**
  * The tenant id for the signed-in tenant account, or null for staff.
  */
-function rent_tenant_id_for_user(PDO $conn, object $user, bool $isStaff): ?int
+function rent_tenant_id_for_user(object $user, bool $isStaff): ?int
 {
     if ($isStaff) {
         return null;
     }
 
-    $stmt = $conn->prepare('SELECT id FROM tenants WHERE user_id = :user_id ORDER BY id ASC LIMIT 1');
-    $stmt->execute([':user_id' => (int) $user->user_id]);
-    $id = $stmt->fetchColumn();
-
-    return $id === false ? null : (int) $id;
-}
-
-/**
- * @return array<string,mixed>|null
- */
-function rent_fetch_record(PDO $conn, int $rentId): ?array
-{
-    $stmt = $conn->prepare(
-        "SELECT r.*, t.name AS tenant_name, t.email AS tenant_email, t.user_id AS tenant_user_id,
-                u.unit_number, p.name AS property_name
-         FROM rent_records r
-         JOIN tenants t ON r.tenant_id = t.id
-         JOIN units u ON r.unit_id = u.id
-         JOIN properties p ON u.property_id = p.id
-         WHERE r.id = :id LIMIT 1"
-    );
-    $stmt->execute([':id' => $rentId]);
-    $row = $stmt->fetch(PDO::FETCH_ASSOC);
-
-    if (!$row) {
+    $tenantsCol = getCollection('tenants');
+    $doc = $tenantsCol->findOne(['user_id' => (string) $user->user_id]);
+    if (!$doc) {
         return null;
     }
-
-    $row['effective_status'] = rent_effective_status($row);
-
-    return $row;
+    $doc = docToArray($doc);
+    return (int) ($doc['legacy_id'] ?? 0);
 }
 
-function rent_clean_proof_url($value): ?string
-{
-    if (!is_string($value)) {
-        return null;
-    }
-    $url = trim($value);
-    if ($url === '') {
-        return null;
-    }
-    if (strlen($url) > 500 || strpos($url, 'https://res.cloudinary.com/') !== 0) {
-        security_json_response(400, ['message' => 'The proof of payment must be an uploaded Cloudinary file.']);
-    }
-
-    return $url;
-}
-
-$tenantAccountId = rent_tenant_id_for_user($conn, $user, $isStaff);
-
-if (!$isStaff && $tenantAccountId === null) {
-    security_json_response(403, ['message' => 'Unauthorized.']);
-}
+$rentCol = getCollection('rent_records');
+$tenantsCol = getCollection('tenants');
+$unitsCol = getCollection('units');
+$propertiesCol = getCollection('properties');
 
 if ($method === 'GET') {
     if ($isStaff) {
         permission_require($actor, 'payments.view');
     }
 
-    $view = isset($_GET['view']) && is_string($_GET['view']) ? strtolower(trim($_GET['view'])) : '';
+    $view = isset($_GET['view']) && is_string($_GET['view'])
+        ? strtolower(trim($_GET['view'])) : '';
 
-    // ---------------------------------------------------------------
-    // Arrears / aging view.
-    // ---------------------------------------------------------------
+    // --- Arrears / aging view ---
     if ($view === 'arrears') {
         if (!$isStaff) {
-            $summary = rent_arrears_for($conn, (int) $tenantAccountId);
-            // When a period is requested, only return arrears for that period.
-            if ($billingPeriod !== null) {
-                $summary['periodKey'] = $billingPeriod;
-                $summary['periodState'] = $billingPeriodState;
-                // Filter out future periods: arrears only exist for past/current.
-                $periodStart = startOfPeriod($billingPeriod)->format('Y-m-d');
-                $periodEnd = startOfPeriod(addMonths($billingPeriod, 1))->format('Y-m-d');
-                // Recompute aging constrained to the requested period.
-                $stmt = $conn->prepare(
-                    "SELECT amount, due_date, status FROM rent_records
-                     WHERE tenant_id = :tenant_id
-                       AND status IN ('Pending','Overdue','Submitted','PendingVerification','Rejected','Reversed')
-                       AND due_date >= :periodStart AND due_date < :periodEnd"
-                );
-                $stmt->execute([
-                    ':tenant_id' => (int) $tenantAccountId,
-                    ':periodStart' => $periodStart,
-                    ':periodEnd' => $periodEnd,
-                ]);
-                $today = new DateTimeImmutable('today', new DateTimeZone(BILLING_TZ));
-                $buckets = ['current' => 0.0, '1_30' => 0.0, '31_60' => 0.0, '61_90' => 0.0, 'over_90' => 0.0];
-                $total = 0.0;
-                $count = 0;
-                foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-                    $due = $row['due_date'] ? new DateTimeImmutable((string) $row['due_date'], new DateTimeZone(BILLING_TZ)) : $today;
-                    if ($due > $today) {
-                        continue;
-                    }
-                    $amount = (float) $row['amount'];
-                    $total += $amount;
-                    $count++;
-                    $days = (int) $due->diff($today)->days;
-                    if ($days === 0) {
-                        $buckets['current'] += $amount;
-                    } elseif ($days <= 30) {
-                        $buckets['1_30'] += $amount;
-                    } elseif ($days <= 60) {
-                        $buckets['31_60'] += $amount;
-                    } elseif ($days <= 90) {
-                        $buckets['61_90'] += $amount;
-                    } else {
-                        $buckets['over_90'] += $amount;
-                    }
-                }
-                $summary['total_due'] = round($total, 2);
-                $summary['invoice_count'] = $count;
-                $summary['buckets'] = array_map(static fn ($value) => round($value, 2), $buckets);
+            $tenantsCol = getCollection('tenants');
+            $tenant = $tenantsCol->findOne(['user_id' => (string) $user->user_id]);
+            if (!$tenant) {
+                security_json_response(404, ['message' => 'Tenant not found.']);
             }
+            $tenant = docToArray($tenant);
+            $summary = deposit_summary((int) $tenant['legacy_id']);
             echo json_encode($summary);
             exit();
         }
 
-        $stmt = $conn->query(
-            "SELECT t.id, t.name, t.email, u.unit_number, p.name AS property_name
-             FROM tenants t
-             LEFT JOIN units u ON t.unit_id = u.id
-             LEFT JOIN properties p ON u.property_id = p.id
-             WHERE t.unit_id IS NOT NULL AND t.status IN ('active','notice')
-             ORDER BY t.name ASC"
-        );
-
+        $tenantsCol = getCollection('tenants');
+        $cursor = $tenantsCol->find([], ['sort' => ['name' => 1]]);
         $rows = [];
-        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-            $summary = rent_arrears_for($conn, (int) $row['id']);
-            if ($summary['total_due'] <= 0) {
+
+        foreach ($cursor as $t) {
+            $t = docToArray($t);
+            $summary = deposit_summary((int) $t['legacy_id']);
+            if ((float) $summary['total_due'] <= 0) {
                 continue;
             }
-            $row['arrears'] = $summary;
-            $rows[] = $row;
+            $t['arrears'] = $summary;
+            $rows[] = $t;
         }
 
         echo json_encode($rows);
         exit();
     }
 
-    // ---------------------------------------------------------------
     // Standard rent register.
-    // ---------------------------------------------------------------
-    $sql = "SELECT r.*, t.name AS tenant_name, t.email AS tenant_email,
-                   u.unit_number, p.name AS property_name,
-                   (SELECT COUNT(*) FROM rent_payments rp
-                     WHERE rp.rent_record_id = r.id AND rp.status = 'submitted') AS pending_proofs
-            FROM rent_records r
-            JOIN tenants t ON r.tenant_id = t.id
-            JOIN units u ON r.unit_id = u.id
-            JOIN properties p ON u.property_id = p.id";
-    $params = [];
-
-    $whereClauses = [];
+    $filter = [];
     if (!$isStaff) {
-        $whereClauses[] = 'r.tenant_id = :tenant_id';
-        $params[':tenant_id'] = (int) $tenantAccountId;
+        $filter['tenant_id'] = strToObjectId($user->user_id ?? '');
     }
 
-    // When a billing period is requested, scope results to that period only.
     if ($billingPeriod !== null) {
-        $periodStart = startOfPeriod($billingPeriod)->format('Y-m-d');
-        $periodEnd = startOfPeriod(addMonths($billingPeriod, 1))->format('Y-m-d');
-        $whereClauses[] = 'r.month_for >= :periodStart AND r.month_for < :periodEnd';
-        $params[':periodStart'] = $periodStart;
-        $params[':periodEnd'] = $periodEnd;
+        $periodStart = $billingPeriod . '-01';
+        $periodEnd = (new DateTime($periodStart))->modify('+1 month')->format('Y-m-d');
+        $filter['month_for'] = ['$gte' => $periodStart, '$lt' => $periodEnd];
     }
 
-    if ($whereClauses !== []) {
-        $sql .= ' WHERE ' . implode(' AND ', $whereClauses);
+    $cursor = $rentCol->find($filter, ['sort' => ['month_for' => -1, 'legacy_id' => -1]]);
+    $records = [];
+
+    foreach ($cursor as $r) {
+        $r = docToArray($r);
+        $r['effective_status'] = rent_effective_status($r);
+
+        $paymentsCol = getCollection('rent_payments');
+        $proofStmt = $paymentsCol->find(
+            ['rent_record_id' => (int) $r['legacy_id']],
+            ['sort' => ['created_at' => -1], 'limit' => 10]
+        );
+        $r['payments'] = array_map('docToArray', iterator_to_array($proofStmt));
+
+        $tenantsCol = getCollection('tenants');
+        $tenantDoc = $tenantsCol->findOne(['legacy_id' => $r['tenant_id']]);
+        if ($tenantDoc) {
+            $tenantDoc = docToArray($tenantDoc);
+            $r['tenant_name'] = $tenantDoc['name'] ?? '';
+            $r['tenant_email'] = $tenantDoc['email'] ?? '';
+        }
+
+        $unitsCol = getCollection('units');
+        $unitDoc = $unitsCol->findOne(['_id' => $r['unit_id']]);
+        if ($unitDoc) {
+            $unitDoc = docToArray($unitDoc);
+            $r['unit_number'] = $unitDoc['unit_number'] ?? '';
+        }
+
+        $propertiesCol = getCollection('properties');
+        $propDoc = $propertiesCol->findOne(['legacy_id' => $unitDoc['property_id'] ?? null]);
+        if ($propDoc) {
+            $propDoc = docToArray($propDoc);
+            $r['property_name'] = $propDoc['name'] ?? '';
+        }
+
+        $records[] = $r;
     }
-
-    $sql .= ' ORDER BY r.month_for DESC, r.id DESC LIMIT 500';
-
-    $stmt = $conn->prepare($sql);
-    $stmt->execute($params);
-    $records = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-    $proofStmt = $conn->prepare(
-        "SELECT id, method, status, proof_url, reference, submitted_at, rejection_reason
-         FROM rent_payments
-         WHERE rent_record_id = :rent_id
-         ORDER BY id DESC LIMIT 10"
-    );
-
-    foreach ($records as &$record) {
-        $record['effective_status'] = rent_effective_status($record);
-        $record['periodKey'] = date('Y-m', strtotime((string) $record['month_for']));
-        $proofStmt->execute([':rent_id' => (int) $record['id']]);
-        $record['payments'] = $proofStmt->fetchAll(PDO::FETCH_ASSOC);
-    }
-    unset($record);
 
     echo json_encode([
         'periodKey' => $billingPeriod,
@@ -277,81 +172,74 @@ if ($method === 'GET') {
 }
 
 if ($method === 'POST') {
-    $data = json_decode(file_get_contents('php://input'));
+    $data = json_decode(file_get_contents("php://input"));
     if (!is_object($data)) {
-        security_json_response(400, ['message' => 'Invalid request body.']);
+        security_json_response(400, ["message" => "Invalid request body."]);
     }
 
-    $action = isset($data->action) && is_string($data->action) ? strtolower(trim($data->action)) : '';
+    $action = isset($data->action) && is_string($data->action)
+        ? strtolower(trim((string) $data->action)) : '';
 
-    // Backwards compatibility with the old UI: a bare method means an
-    // authorised staff member is recording a completed payment.
     if ($action === '') {
-        $legacyMethod = isset($data->method) && is_string($data->method) ? strtolower(trim($data->method)) : '';
+        $legacyMethod = isset($data->method) && is_string($data->method)
+            ? strtolower(trim((string) $data->method)) : '';
         $action = $legacyMethod === 'cash' ? 'record_cash' : 'verify_eft';
     }
 
-    // -------------------------------------------------------------------
-    // Generate obligations from the active lease.
-    // -------------------------------------------------------------------
     if ($action === 'generate') {
         if (!$isStaff) {
-            security_json_response(403, ['message' => 'Unauthorized. Staff access required.']);
+            security_json_response(403, ["message" => "Unauthorized. Staff access required."]);
         }
         permission_require($actor, 'payments.reconcile');
 
-        $tenantId = filter_var($data->tenant_id ?? 0, FILTER_VALIDATE_INT);
-        if ($tenantId === false || $tenantId < 1) {
-            security_json_response(400, ['message' => 'A valid tenant is required.']);
+        $tenantId = strToObjectId($data->tenant_id ?? '');
+        if (!$tenantId) {
+            security_json_response(400, ["message" => "A valid tenant is required."]);
         }
 
-        $stmt = $conn->prepare('SELECT id, unit_id, rent_due_day FROM tenants WHERE id = :id LIMIT 1');
-        $stmt->execute([':id' => $tenantId]);
-        $tenant = $stmt->fetch(PDO::FETCH_ASSOC);
+        $tenantsCol = getCollection('tenants');
+        $tenant = $tenantsCol->findOne(['_id' => $tenantId]);
         if (!$tenant || empty($tenant['unit_id'])) {
-            security_json_response(404, ['message' => 'Tenant not found or not linked to a unit.']);
+            security_json_response(404, ["message" => "Tenant not found or not linked to a unit."]);
         }
 
-        $lease = lease_current($conn, (int) $tenantId);
+        $lease = lease_current((int) $tenant['legacy_id']);
         if ($lease === null || $lease['status'] !== 'active') {
-            security_json_response(409, ['message' => 'An active lease is required before rent obligations can be generated.']);
+            security_json_response(409, ["message" => "An active lease is required before rent obligations can be generated."]);
         }
 
-        $dueDay = !empty($tenant['rent_due_day']) ? (int) $tenant['rent_due_day'] : 1;
-        $created = rent_generate_obligations(
-            $conn,
-            (int) $tenantId,
+        $dueDay = isset($tenant['rent_due_day']) ? (int) $tenant['rent_due_day'] : 1;
+        $created = rent_generate_obligations_mongo(
+            (int) $tenant['legacy_id'],
             (int) $tenant['unit_id'],
-            (int) $lease['id'],
+            (int) $lease['legacy_id'],
             (string) $lease['start_date'],
             (string) $lease['end_date'],
             (float) $lease['monthly_rent'],
             $dueDay
         );
 
-        audit_log($conn, (int) $user->user_id, 'rent.obligations_generated', [
+        audit_log((int) $user->user_id, 'rent.obligations_generated', [
             'entity_type' => 'tenant',
-            'entity_id' => (int) $tenantId,
-            'meta' => ['created' => $created, 'lease_id' => (int) $lease['id'], 'due_day' => $dueDay],
+            'entity_id' => (int) $tenant['legacy_id'],
+            'meta' => ['created' => $created, 'lease_id' => (int) $lease['legacy_id'], 'due_day' => $dueDay],
         ]);
 
-        security_json_response(200, ['message' => 'Rent obligations generated.', 'created' => $created]);
+        security_json_response(200, ["message" => "Rent obligations generated.", "created" => $created]);
     }
 
-    $rentId = filter_var($data->id ?? 0, FILTER_VALIDATE_INT);
-    if ($rentId === false || $rentId < 1) {
-        security_json_response(400, ['message' => 'A valid rent record id is required.']);
+    $rentId = strToObjectId($data->id ?? '');
+    if (!$rentId) {
+        security_json_response(400, ["message" => "A valid rent record id is required."]);
     }
 
-    $record = rent_fetch_record($conn, (int) $rentId);
+    $record = $rentCol->findOne(['_id' => $rentId]);
     if (!$record) {
-        security_json_response(404, ['message' => 'Rent record not found.']);
+        security_json_response(404, ["message" => "Rent record not found."]);
     }
 
     // Resolve the period for this rent record and enforce write access.
-    // Past periods are read-only (receipts viewable); current period allows
-    // writes; future periods are already rejected above.
-    $recordPeriodKey = date('Y-m', strtotime((string) $record['month_for']));
+    $recordPeriodKey = $record['month_for'] ?? '';
     $recordPeriodState = stateFor($recordPeriodKey, $record);
 
     if ($recordPeriodState === PERIOD_HIDDEN) {
@@ -365,154 +253,118 @@ if ($method === 'POST') {
         ]);
     }
     if ($recordPeriodState === PERIOD_PAST_RESTRICTED) {
-        // Past unpaid periods: service actions blocked, receipts still viewable.
         security_json_response(402, [
             'error' => 'PAYMENT_REQUIRED',
             'message' => 'Service actions are blocked for this period. Only receipts remain viewable.',
         ]);
     }
 
-    // -------------------------------------------------------------------
-    // Tenant submits EFT proof of payment for their own obligation.
-    // -------------------------------------------------------------------
+    // Tenant submits EFT proof
     if ($action === 'submit_eft') {
         if ($isStaff) {
             permission_require($actor, 'payments.verify_eft');
-        } elseif ((int) $record['tenant_id'] !== (int) $tenantAccountId) {
-            security_json_response(403, ['message' => 'You can only submit proof for your own rent.']);
+        } elseif ((int) $record['tenant_id'] !== (int) $user->user_id) {
+            security_json_response(403, ["message" => 'You can only submit proof for your own rent.']);
         }
 
         if (in_array((string) $record['status'], ['Paid'], true)) {
-            security_json_response(409, ['message' => 'This rent record has already been paid.']);
+            security_json_response(409, ["message" => 'This rent record has already been paid.']);
         }
         if (in_array((string) $record['status'], ['Submitted', 'PendingVerification'], true)) {
-            security_json_response(409, ['message' => 'A proof of payment is already awaiting verification.']);
+            security_json_response(409, ["message" => 'A proof of payment is already awaiting verification.']);
         }
 
-        $proofUrl = rent_clean_proof_url($data->proof_url ?? null);
+        $proofUrl = security_clean_text($data->proof_url ?? '', 500);
         if ($proofUrl === null) {
-            security_json_response(400, ['message' => 'Upload proof of payment before submitting.']);
+            security_json_response(400, ["message" => 'Upload proof of payment before submitting.']);
         }
 
         $reference = security_clean_text($data->reference ?? '', 100);
 
-        try {
-            $conn->beginTransaction();
+        $rentsCol = getCollection('rent_payments');
+        $result = $rentsCol->insertOne([
+            'legacy_id' => null,
+            'rent_record_id' => (int) $record['legacy_id'],
+            'tenant_id' => (int) $record['tenant_id'],
+            'method' => 'eft',
+            'amount' => (float) $record['amount'],
+            'status' => 'submitted',
+            'proof_url' => $proofUrl,
+            'reference' => $reference !== '' ? $reference : null,
+            'submitted_by' => (int) $user->user_id,
+            'submitted_at' => new DateTime(),
+        ]);
 
-            $conn->prepare(
-                "INSERT INTO rent_payments
-                    (rent_record_id, tenant_id, method, amount, status, proof_url, reference, submitted_by, submitted_at)
-                 VALUES
-                    (:rent_record_id, :tenant_id, 'eft', :amount, 'submitted', :proof_url, :reference, :submitted_by, NOW())"
-            )->execute([
-                ':rent_record_id' => (int) $rentId,
-                ':tenant_id' => (int) $record['tenant_id'],
-                ':amount' => $record['amount'],
-                ':proof_url' => $proofUrl,
-                ':reference' => $reference !== '' ? $reference : null,
-                ':submitted_by' => (int) $user->user_id,
-            ]);
+        $rentsCol->updateOne(
+            ['_id' => $result->getInsertedId()],
+            ['$set' => ['legacy_id' => (int) $result->getInsertedId()]]
+        ]);
 
-            $conn->prepare("UPDATE rent_records SET status = 'Submitted' WHERE id = :id AND status <> 'Paid'")
-                ->execute([':id' => (int) $rentId]);
+        $rentCol->updateOne(
+            ['_id' => $rentId],
+            ['$set' => ['status' => 'Submitted', 'updated_at' => new DateTime()]]
+        ]);
 
-            $conn->commit();
-        } catch (Throwable $e) {
-            if ($conn->inTransaction()) {
-                $conn->rollBack();
-            }
-            error_log('EFT proof submission failed: ' . $e->getMessage());
-            security_json_response(500, ['message' => 'The proof of payment could not be submitted.']);
-        }
-
-        audit_log($conn, (int) $user->user_id, 'rent.eft_submitted', [
+        audit_log((int) $user->user_id, 'rent.eft_submitted', [
             'entity_type' => 'rent_record',
-            'entity_id' => (int) $rentId,
+            'entity_id' => (int) $record['legacy_id'],
             'meta' => ['tenant_id' => (int) $record['tenant_id']],
         ]);
 
-        security_json_response(201, ['message' => 'Proof of payment submitted for verification.']);
+        security_json_response(201, ["message" => 'Proof of payment submitted for verification.']);
     }
 
-    // All remaining actions are staff-only.
+    // All remaining actions are staff-only
     if (!$isStaff) {
-        security_json_response(403, ['message' => 'Unauthorized. Staff access required.']);
+        security_json_response(403, ["message" => 'Unauthorized. Staff access required.']);
     }
 
-    // -------------------------------------------------------------------
-    // Record a cash payment and issue a sequential receipt.
-    // -------------------------------------------------------------------
+    // Record cash payment or verify EFT
     if ($action === 'record_cash' || $action === 'verify_eft') {
         if ($action === 'record_cash') {
             permission_require($actor, 'payments.record_cash');
             $methodName = 'Cash';
             $paymentMethod = 'cash';
-            $paymentId = null;
         } else {
             permission_require($actor, 'payments.verify_eft');
             $methodName = 'EFT';
             $paymentMethod = 'eft';
 
-            $proof = $conn->prepare(
-                "SELECT id FROM rent_payments
-                 WHERE rent_record_id = :rent_id AND method = 'eft' AND status = 'submitted'
-                 ORDER BY id DESC LIMIT 1"
-            );
-            $proof->execute([':rent_id' => (int) $rentId]);
-            $paymentId = $proof->fetchColumn();
-            $paymentId = $paymentId === false ? null : (int) $paymentId;
+            $rentsCol = getCollection('rent_payments');
+            $proof = $rentsCol->findOne([
+                'rent_record_id' => (int) $record['legacy_id'],
+                'method' => 'eft',
+                'status' => 'submitted',
+            ], ['sort' => ['created_at' => -1]]);
+            $paymentId = $proof ? (string) $proof->getInsertedId() : null;
         }
 
         if ((string) $record['status'] === 'Paid') {
-            security_json_response(409, ['message' => 'This rent record has already been paid.']);
+            security_json_response(409, ["message" => 'This rent record has already been paid.']);
         }
-        if ($action === 'verify_eft' && $paymentId === null) {
-            security_json_response(409, ['message' => 'There is no EFT proof awaiting verification for this record.']);
-        }
-
-        try {
-            $conn->beginTransaction();
-
-            if ($action === 'record_cash') {
-                $conn->prepare(
-                    "INSERT INTO rent_payments
-                        (rent_record_id, tenant_id, method, amount, status, submitted_by, verified_by, verified_at)
-                     VALUES
-                        (:rent_record_id, :tenant_id, 'cash', :amount, 'verified', :actor, :actor, NOW())"
-                )->execute([
-                    ':rent_record_id' => (int) $rentId,
-                    ':tenant_id' => (int) $record['tenant_id'],
-                    ':amount' => $record['amount'],
-                    ':actor' => (int) $user->user_id,
-                ]);
-                $paymentId = (int) $conn->lastInsertId();
-            } else {
-                $conn->prepare(
-                    "UPDATE rent_payments
-                     SET status = 'verified', verified_by = :actor, verified_at = NOW()
-                     WHERE id = :id AND status = 'submitted'"
-                )->execute([':actor' => (int) $user->user_id, ':id' => $paymentId]);
-            }
-
-            $receipt = rent_issue_receipt($conn, $record, $paymentId, $paymentMethod, (int) $user->user_id);
-
-            if ($paymentId !== null) {
-                $conn->prepare('UPDATE rent_payments SET receipt_id = :receipt_id WHERE id = :id')
-                    ->execute([':receipt_id' => $receipt['id'], ':id' => $paymentId]);
-            }
-
-            $conn->commit();
-        } catch (Throwable $e) {
-            if ($conn->inTransaction()) {
-                $conn->rollBack();
-            }
-            error_log('Rent payment recording failed: ' . $e->getMessage());
-            security_json_response(500, ['message' => 'The payment could not be recorded.']);
+        if ($action === 'verify_eft' && !$paymentId) {
+            security_json_response(409, ["message" => 'There is no EFT proof awaiting verification for this record.']);
         }
 
-        audit_log($conn, (int) $user->user_id, 'rent.payment_recorded', [
+        $receipt = rent_issue_receipt_mongo(
+            (int) $record['legacy_id'],
+            (int) $record['tenant_id'],
+            $paymentId ? (int) $paymentId : null,
+            $paymentMethod,
+            (int) $user->user_id
+        );
+
+        if ($paymentId !== null) {
+            $rentsCol = getCollection('rent_payments');
+            $rentsCol->updateOne(
+                ['_id' => new ObjectId($paymentId)],
+                ['$set' => ['receipt_id' => $receipt['id']]]
+            );
+        }
+
+        audit_log((int) $user->user_id, 'rent.payment_recorded', [
             'entity_type' => 'rent_record',
-            'entity_id' => (int) $rentId,
+            'entity_id' => (int) $record['legacy_id'],
             'meta' => [
                 'method' => $paymentMethod,
                 'payment_id' => $paymentId,
@@ -527,204 +379,190 @@ if ($method === 'POST') {
         ]);
     }
 
-    // -------------------------------------------------------------------
-    // Record a physical card terminal (Ozow / card machine) payment.
-    // No online gateway flow: the landlord takes the card in person and
-    // records the result here. Issues a sequential receipt.
-    // -------------------------------------------------------------------
+    // Record card machine payment
     if ($action === 'record_card_machine') {
         permission_require($actor, 'payments.record_cash');
 
         $methodRaw = isset($data->method) && is_string($data->method)
-            ? strtolower(trim($data->method))
-            : '';
+            ? strtolower(trim((string) $data->method)) : '';
         if (!in_array($methodRaw, ['card_machine', 'ozow'], true)) {
-            security_json_response(400, ['message' => 'Method must be "card_machine" or "ozow".']);
+            security_json_response(400, ["message" => 'Method must be "card_machine" or "ozow".']);
         }
 
         $amount = filter_var($data->amount ?? null, FILTER_VALIDATE_FLOAT);
         if ($amount === false || $amount <= 0) {
-            security_json_response(400, ['message' => 'A valid payment amount is required.']);
+            security_json_response(400, ["message" => 'A valid payment amount is required.']);
         }
 
         $reference = security_clean_text($data->reference ?? '', 100);
         $note = security_clean_text($data->note ?? '', 500);
 
         if ((string) $record['status'] === 'Paid') {
-            security_json_response(409, ['message' => 'This rent record has already been paid.']);
+            security_json_response(409, ["message" => 'This rent record has already been paid.']);
         }
 
-        try {
-            $rentPaymentsCollection = getCollection('rent_payments');
-            $rentRecordsCollection = getCollection('rent_records');
+        $rentsCol = getCollection('rent_payments');
+        $result = $rentsCol->insertOne([
+            'legacy_id' => null,
+            'rent_record_id' => (int) $record['legacy_id'],
+            'tenant_id' => (int) $record['tenant_id'],
+            'method' => $methodRaw,
+            'amount' => $amount,
+            'status' => 'verified',
+            'proof_url' => null,
+            'reference' => $reference !== '' ? $reference : null,
+            'submitted_by' => (int) $user->user_id,
+            'verified_by' => (int) $user->user_id,
+            'verified_at' => new DateTime(),
+        ]);
 
-            $paymentId = $rentPaymentsCollection->insertOne([
-                'rent_record_id' => new \MongoDB\BSON\ObjectId((string) $rentId),
-                'tenant_id' => new \MongoDB\BSON\ObjectId((string) $record['tenant_id']),
+        $paymentId = (string) $result->getInsertedId();
+        $rentsCol->updateOne(
+            ['_id' => $result->getInsertedId()],
+            ['$set' => ['legacy_id' => (int) $result->getInsertedId()]]
+        ]);
+
+        $receiptNumber = 'RCPT-' . date('Ymd') . '-' . str_pad((string) $paymentId, 6, '0', STR_PAD_LEFT);
+
+        $rentsCol->updateOne(
+            ['_id' => new ObjectId($paymentId)],
+            ['$set' => ['receipt_id' => $receiptNumber]]
+        );
+
+        $rentCol->updateOne(
+            ['_id' => $rentId],
+            ['$set' => ['status' => 'Paid', 'updated_at' => new DateTime()]]
+        ]);
+
+        audit_log((int) $user->user_id, 'rent.card_machine_payment', [
+            'entity_type' => 'rent_record',
+            'entity_id' => (string) $rentId,
+            'meta' => [
                 'method' => $methodRaw,
-                'amount' => $amount,
-                'status' => 'verified',
-                'proof_url' => null,
-                'reference' => $reference !== '' ? $reference : null,
-                'submitted_by' => new \MongoDB\BSON\ObjectId((string) $user->user_id),
-                'verified_by' => new \MongoDB\BSON\ObjectId((string) $user->user_id),
-                'verified_at' => new DateTime()
-            ])->getInsertedId();
-
-            // Issue receipt
-            $receiptNumber = 'RCPT-' . date('Ymd') . '-' . str_pad((string) $paymentId, 6, '0', STR_PAD_LEFT);
-
-            $rentPaymentsCollection->updateOne(
-                ['_id' => $paymentId],
-                ['$set' => ['receipt_id' => $receiptNumber]]
-            );
-
-            $rentRecordsCollection->updateOne(
-                ['_id' => new \MongoDB\BSON\ObjectId((string) $rentId)],
-                ['$set' => ['status' => 'Paid']]
-            );
-
-            audit_log($conn, (int) $user->user_id, 'rent.card_machine_payment', [
-                'entity_type' => 'rent_record',
-                'entity_id' => (string) $rentId,
-                'meta' => [
-                    'method' => $methodRaw,
-                    'payment_id' => (string) $paymentId,
-                    'receipt_number' => $receiptNumber,
-                    'amount' => $amount,
-                    'reference' => $reference,
-                    'note' => $note,
-                ],
-            ]);
-
-            security_json_response(200, [
-                'message' => 'Card machine payment recorded.',
+                'payment_id' => (string) $paymentId,
                 'receipt_number' => $receiptNumber,
-                'receipt_id' => (string) $paymentId,
-                'method' => $methodRaw,
                 'amount' => $amount,
-            ]);
-        } catch (Throwable $e) {
-            error_log('Card machine payment recording failed: ' . $e->getMessage());
-            security_json_response(500, ['message' => 'The payment could not be recorded.']);
-        }
+                'reference' => $reference,
+                'note' => $note,
+            ],
+        ]);
+
+        security_json_response(200, [
+            'message' => 'Card machine payment recorded.',
+            'receipt_number' => $receiptNumber,
+            'receipt_id' => (string) $paymentId,
+            'method' => $methodRaw,
+            'amount' => $amount,
+        ]);
     }
 
-    // -------------------------------------------------------------------
-    // Reject an EFT proof with a reason.
-    // -------------------------------------------------------------------
+    // Reject EFT proof
     if ($action === 'reject_eft') {
         permission_require($actor, 'payments.verify_eft');
 
         $reason = security_clean_text($data->reason ?? '', 500);
         if (strlen($reason) < 3) {
-            security_json_response(400, ['message' => 'A rejection reason is required.']);
+            security_json_response(400, ["message" => 'A rejection reason is required.']);
         }
 
-        $proof = $conn->prepare(
-            "SELECT id FROM rent_payments
-             WHERE rent_record_id = :rent_id AND method = 'eft' AND status = 'submitted'
-             ORDER BY id DESC LIMIT 1"
+        $rentsCol = getCollection('rent_payments');
+        $proof = $rentsCol->findOne([
+            'rent_record_id' => (int) $record['legacy_id'],
+            'method' => 'eft',
+            'status' => 'submitted',
+        ], ['sort' => ['created_at' => -1]]);
+
+        if (!$proof) {
+            security_json_response(409, ["message" => 'There is no EFT proof awaiting verification for this record.']);
+        }
+
+        $paymentId = (string) $proof->getInsertedId();
+
+        $rentsCol->updateOne(
+            ['_id' => new ObjectId($paymentId)],
+            ['$set' => [
+                'status' => 'rejected',
+                'rejection_reason' => $reason,
+                'verified_by' => (int) $user->user_id,
+                'verified_at' => new DateTime(),
+            ]]
         );
-        $proof->execute([':rent_id' => (int) $rentId]);
-        $paymentId = $proof->fetchColumn();
 
-        if ($paymentId === false) {
-            security_json_response(409, ['message' => 'There is no EFT proof awaiting verification for this record.']);
-        }
-
-        try {
-            $conn->beginTransaction();
-
-            $conn->prepare(
-                "UPDATE rent_payments
-                 SET status = 'rejected', rejection_reason = :reason, verified_by = :actor, verified_at = NOW()
-                 WHERE id = :id AND status = 'submitted'"
-            )->execute([':reason' => $reason, ':actor' => (int) $user->user_id, ':id' => (int) $paymentId]);
-
-            $conn->prepare("UPDATE rent_records SET status = 'Rejected' WHERE id = :id AND status <> 'Paid'")
-                ->execute([':id' => (int) $rentId]);
-
-            $conn->commit();
-        } catch (Throwable $e) {
-            if ($conn->inTransaction()) {
-                $conn->rollBack();
-            }
-            error_log('EFT rejection failed: ' . $e->getMessage());
-            security_json_response(500, ['message' => 'The proof of payment could not be rejected.']);
-        }
-
-        audit_log($conn, (int) $user->user_id, 'rent.eft_rejected', [
-            'entity_type' => 'rent_record',
-            'entity_id' => (int) $rentId,
-            'meta' => ['payment_id' => (int) $paymentId, 'reason' => $reason],
+        $rentCol->updateOne(
+            ['_id' => $rentId],
+            ['$set' => ['status' => 'Rejected', 'updated_at' => new DateTime()]]
         ]);
 
-        security_json_response(200, ['message' => 'Proof of payment rejected.']);
+        audit_log((int) $user->user_id, 'rent.eft_rejected', [
+            'entity_type' => 'rent_record',
+            'entity_id' => (int) $record['legacy_id'],
+            'meta' => ['payment_id' => (string) $paymentId, 'reason' => $reason],
+        ]);
+
+        security_json_response(200, ["message" => 'Proof of payment rejected.']);
     }
 
-    // -------------------------------------------------------------------
-    // Reverse a verified payment and void its receipt (auditable).
-    // -------------------------------------------------------------------
+    // Reverse a verified payment
     if ($action === 'reverse') {
         permission_require($actor, 'payments.reverse');
 
         $reason = security_clean_text($data->reason ?? '', 500);
         if (strlen($reason) < 3) {
-            security_json_response(400, ['message' => 'A reversal reason is required.']);
+            security_json_response(400, ["message" => 'A reversal reason is required.']);
         }
 
-        $verified = $conn->prepare(
-            "SELECT id, receipt_id FROM rent_payments
-             WHERE rent_record_id = :rent_id AND status = 'verified'
-             ORDER BY id DESC LIMIT 1"
+        $rentsCol = getCollection('rent_payments');
+        $verified = $rentsCol->findOne([
+            'rent_record_id' => (int) $record['legacy_id'],
+            'status' => 'verified',
+        ], ['sort' => ['created_at' => -1]]);
+
+        if (!$verified) {
+            security_json_response(409, ["message" => 'There is no verified payment to reverse for this record.']);
+        }
+
+        $paymentId = (string) $verified->getInsertedId();
+
+        $rentsCol->updateOne(
+            ['_id' => new ObjectId($paymentId)],
+            ['$set' => [
+                'status' => 'reversed',
+                'reversed_by' => (int) $user->user_id,
+                'reversed_at' => new DateTime(),
+                'reversal_reason' => $reason,
+            ]]
         );
-        $verified->execute([':rent_id' => (int) $rentId]);
-        $payment = $verified->fetch(PDO::FETCH_ASSOC);
 
-        if (!$payment) {
-            security_json_response(409, ['message' => 'There is no verified payment to reverse for this record.']);
+        if (!empty($verified['receipt_id'])) {
+            $receiptsCol = getCollection('receipts');
+            $receiptsCol->updateOne(
+                ['_id' => new ObjectId($verified['receipt_id'])],
+                ['$set' => [
+                    'status' => 'voided',
+                    'voided_by' => (int) $user->user_id,
+                    'voided_at' => new DateTime(),
+                    'void_reason' => $reason,
+                ]]
+            );
         }
 
-        try {
-            $conn->beginTransaction();
+        $rentCol->updateOne(
+            ['_id' => $rentId],
+            ['$set' => [
+                'status' => 'Reversed',
+                'payment_method' => null,
+                'paid_date' => null,
+                'updated_at' => new DateTime(),
+            ]]
+        );
 
-            $conn->prepare(
-                "UPDATE rent_payments
-                 SET status = 'reversed', reversed_by = :actor, reversed_at = NOW(), reversal_reason = :reason
-                 WHERE id = :id AND status = 'verified'"
-            )->execute([':actor' => (int) $user->user_id, ':reason' => $reason, ':id' => (int) $payment['id']]);
-
-            if (!empty($payment['receipt_id'])) {
-                $conn->prepare(
-                    "UPDATE receipts
-                     SET status = 'voided', voided_by = :actor, voided_at = NOW(), void_reason = :reason
-                     WHERE id = :id AND status = 'issued'"
-                )->execute([':actor' => (int) $user->user_id, ':reason' => $reason, ':id' => (int) $payment['receipt_id']]);
-            }
-
-            $conn->prepare(
-                "UPDATE rent_records
-                 SET status = 'Reversed', payment_method = NULL, paid_date = NULL
-                 WHERE id = :id"
-            )->execute([':id' => (int) $rentId]);
-
-            $conn->commit();
-        } catch (Throwable $e) {
-            if ($conn->inTransaction()) {
-                $conn->rollBack();
-            }
-            error_log('Rent reversal failed: ' . $e->getMessage());
-            security_json_response(500, ['message' => 'The payment could not be reversed.']);
-        }
-
-        audit_log($conn, (int) $user->user_id, 'rent.payment_reversed', [
+        audit_log((int) $user->user_id, 'rent.payment_reversed', [
             'entity_type' => 'rent_record',
-            'entity_id' => (int) $rentId,
-            'meta' => ['payment_id' => (int) $payment['id'], 'reason' => $reason],
+            'entity_id' => (int) $record['legacy_id'],
+            'meta' => ['payment_id' => (int) $paymentId, 'reason' => $reason],
         ]);
 
-        security_json_response(200, ['message' => 'Payment reversed and the receipt was voided.']);
+        security_json_response(200, ["message" => 'Payment reversed and the receipt was voided.']);
     }
 
     security_json_response(400, ['message' => 'Unsupported action.']);

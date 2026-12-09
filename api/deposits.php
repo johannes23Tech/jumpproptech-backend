@@ -24,43 +24,51 @@ if (!permission_is_staff($actor)) {
 if ($method === 'GET') {
     permission_require($actor, 'deposits.view');
 
+    $tenantsCol = getCollection('tenants');
+    $unitsCol = getCollection('units');
+    $propertiesCol = getCollection('properties');
+    $depositsCol = getCollection('deposit_transactions');
+
     $tenantId = filter_var($_GET['tenant_id'] ?? 0, FILTER_VALIDATE_INT);
 
     if ($tenantId !== false && $tenantId !== null && $tenantId > 0) {
-        $stmt = $conn->prepare(
-            "SELECT t.id, t.name, t.deposit, t.status, u.unit_number, p.name AS property_name
-             FROM tenants t
-             LEFT JOIN units u ON t.unit_id = u.id
-             LEFT JOIN properties p ON u.property_id = p.id
-             WHERE t.id = :id LIMIT 1"
-        );
-        $stmt->execute([':id' => $tenantId]);
-        $tenant = $stmt->fetch(PDO::FETCH_ASSOC);
-
+        $tenant = $tenantsCol->findOne(['legacy_id' => $tenantId]);
         if (!$tenant) {
             security_json_response(404, ['message' => 'Tenant not found.']);
         }
+        $tenant = docToArray($tenant);
 
-        $tenant['summary'] = deposit_summary($conn, (int) $tenantId);
-        $tenant['transactions'] = deposit_transactions($conn, (int) $tenantId);
+        $unitNumber = '';
+        $propertyName = '';
+        if (isset($tenant['unit_id'])) {
+            $unit = $unitsCol->findOne(['_id' => $tenant['unit_id']]);
+            if ($unit) {
+                $unit = docToArray($unit);
+                $unitNumber = $unit['unit_number'] ?? '';
+                $prop = $propertiesCol->findOne(['legacy_id' => $unit['property_id']]);
+                if ($prop) {
+                    $prop = docToArray($prop);
+                    $propertyName = $prop['name'] ?? '';
+                }
+            }
+        }
+
+        $tenant['unit_number'] = $unitNumber;
+        $tenant['property_name'] = $propertyName;
+
+        $tenant['summary'] = deposit_summary((int) $tenantId);
+        $tenant['transactions'] = deposit_transactions((int) $tenantId);
 
         echo json_encode($tenant);
         exit();
     }
 
     // Portfolio view: one summary per tenant, without dumping every ledger row.
-    $stmt = $conn->query(
-        "SELECT t.id, t.name, t.email, t.deposit, t.status, u.unit_number, p.name AS property_name
-         FROM tenants t
-         LEFT JOIN units u ON t.unit_id = u.id
-         LEFT JOIN properties p ON u.property_id = p.id
-         WHERE t.unit_id IS NOT NULL
-         ORDER BY t.name ASC"
-    );
-
+    $cursor = $tenantsCol->find(['unit_id' => ['$exists' => true]], ['sort' => ['name' => 1]]);
     $rows = [];
-    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-        $row['summary'] = deposit_summary($conn, (int) $row['id']);
+    foreach ($cursor as $row) {
+        $row = docToArray($row);
+        $row['summary'] = deposit_summary((int) $row['legacy_id']);
         $rows[] = $row;
     }
 
@@ -76,14 +84,13 @@ if ($method === 'POST') {
         security_json_response(400, ['message' => 'Invalid request body.']);
     }
 
-    $tenantId = filter_var($data->tenant_id ?? 0, FILTER_VALIDATE_INT);
-    if ($tenantId === false || $tenantId < 1) {
+    $tenantId = strToObjectId($data->tenant_id ?? '');
+    if (!$tenantId) {
         security_json_response(400, ['message' => 'A valid tenant is required.']);
     }
 
-    $tenantStmt = $conn->prepare('SELECT id, unit_id FROM tenants WHERE id = :id LIMIT 1');
-    $tenantStmt->execute([':id' => $tenantId]);
-    $tenant = $tenantStmt->fetch(PDO::FETCH_ASSOC);
+    $tenantsCol = getCollection('tenants');
+    $tenant = $tenantsCol->findOne(['_id' => $tenantId]);
     if (!$tenant) {
         security_json_response(404, ['message' => 'Tenant not found.']);
     }
@@ -109,11 +116,13 @@ if ($method === 'POST') {
     $reference = security_clean_text($data->reference ?? '', 100);
     $notes = security_clean_text($data->notes ?? '', 2000);
 
-    $leaseId = filter_var($data->lease_id ?? 0, FILTER_VALIDATE_INT);
-    $leaseId = ($leaseId !== false && $leaseId !== null && $leaseId > 0) ? (int) $leaseId : null;
+    $leaseId = strToObjectId($data->lease_id ?? '');
+    if (!$leaseId) {
+        $leaseId = null;
+    }
 
     if (in_array($type, ['deduction', 'refund'], true)) {
-        $summary = deposit_summary($conn, (int) $tenantId);
+        $summary = deposit_summary((int) $tenantId);
         if ($amount > $summary['balance']) {
             security_json_response(409, [
                 'message' => 'A ' . $type . ' cannot exceed the held deposit balance of R '
@@ -122,46 +131,36 @@ if ($method === 'POST') {
         }
     }
 
-    try {
-        $conn->beginTransaction();
+    $depositsCol = getCollection('deposit_transactions');
+    $result = $depositsCol->insertOne([
+        'legacy_id' => null,
+        'tenant_id' => $tenantId,
+        'lease_id' => $leaseId,
+        'type' => $type,
+        'amount' => $amount,
+        'method' => $methodName !== '' ? $methodName : null,
+        'reference' => $reference !== '' ? $reference : null,
+        'notes' => $notes !== '' ? $notes : null,
+        'recorded_by' => (int) $user->user_id,
+        'recorded_at' => new DateTime(),
+    ]);
 
-        $stmt = $conn->prepare(
-            "INSERT INTO deposit_transactions
-                (tenant_id, lease_id, type, amount, method, reference, notes, recorded_by, recorded_at)
-             VALUES
-                (:tenant_id, :lease_id, :type, :amount, :method, :reference, :notes, :recorded_by, NOW())"
-        );
-        $stmt->execute([
-            ':tenant_id' => (int) $tenantId,
-            ':lease_id' => $leaseId,
-            ':type' => $type,
-            ':amount' => $amount,
-            ':method' => $methodName !== '' ? $methodName : null,
-            ':reference' => $reference !== '' ? $reference : null,
-            ':notes' => $notes !== '' ? $notes : null,
-            ':recorded_by' => (int) $user->user_id,
-        ]);
-        $transactionId = (int) $conn->lastInsertId();
+    $transactionId = (string) $result->getInsertedId();
+    $depositsCol->updateOne(
+        ['_id' => $result->getInsertedId()],
+        ['$set' => ['legacy_id' => (int) $result->getInsertedId()]]
+    );
 
-        $conn->commit();
-    } catch (Throwable $e) {
-        if ($conn->inTransaction()) {
-            $conn->rollBack();
-        }
-        error_log('Deposit transaction failed: ' . $e->getMessage());
-        security_json_response(500, ['message' => 'The deposit movement could not be recorded.']);
-    }
-
-    audit_log($conn, (int) $user->user_id, 'deposit.' . $type, [
+    audit_log((int) $user->user_id, 'deposit.' . $type, [
         'entity_type' => 'tenant',
         'entity_id' => (int) $tenantId,
-        'meta' => ['amount' => $amount, 'method' => $methodName ?: null, 'transaction_id' => $transactionId],
+        'meta' => ['amount' => $amount, 'method' => $methodName ?: null, 'transaction_id' => (string) $result->getInsertedId()],
     ]);
 
     security_json_response(201, [
         'message' => 'Deposit movement recorded.',
-        'id' => $transactionId,
-        'summary' => deposit_summary($conn, (int) $tenantId),
+        'id' => (int) $result->getInsertedId(),
+        'summary' => deposit_summary((int) $tenantId),
     ]);
 }
 

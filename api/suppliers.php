@@ -16,8 +16,15 @@ if (!permission_is_staff($actor)) {
 if ($method === 'GET') {
     permission_require($actor, 'suppliers.view');
 
-    $stmt = $conn->query("SELECT * FROM suppliers ORDER BY name ASC");
-    echo json_encode($stmt->fetchAll(PDO::FETCH_ASSOC));
+    $suppliersCol = getCollection('suppliers');
+    $cursor = $suppliersCol->find([], ['sort' => ['name' => 1]]);
+    $suppliers = [];
+
+    foreach ($cursor as $s) {
+        $suppliers[] = docToArray($s);
+    }
+
+    echo json_encode($suppliers);
     exit();
 }
 
@@ -31,14 +38,17 @@ if ($method === 'POST') {
 
     // Support delete action
     if (isset($data->action) && $data->action === 'delete') {
-        $id = filter_var($data->id ?? 0, FILTER_VALIDATE_INT);
-        if ($id === false || $id < 1) {
+        $id = strToObjectId($data->id ?? '');
+        if (!$id) {
             security_json_response(400, ["message" => "A valid supplier id is required."]);
         }
-        $conn->prepare("DELETE FROM suppliers WHERE id = :id")->execute([':id' => $id]);
-        audit_log($conn, (int) $user->user_id, 'supplier.deleted', [
+
+        $suppliersCol = getCollection('suppliers');
+        $suppliersCol->deleteOne(['_id' => $id]);
+
+        audit_log((int) $user->user_id, 'supplier.deleted', [
             'entity_type' => 'supplier',
-            'entity_id' => $id,
+            'entity_id' => (string) $id,
         ]);
         echo json_encode(["message" => "Supplier deleted."]);
         exit();
@@ -58,24 +68,27 @@ if ($method === 'POST') {
         security_json_response(400, ["message" => "A valid email is required."]);
     }
 
-    $conn->prepare(
-        "INSERT INTO suppliers (name, trade, contact_name, phone, email, is_active)
-         VALUES (:name, :trade, :contact_name, :phone, :email, :is_active)"
-    )->execute([
-        ':name' => $name,
-        ':trade' => $trade,
-        ':contact_name' => $contactName,
-        ':phone' => $phone,
-        ':email' => $email,
-        ':is_active' => $isActive
+    $suppliersCol = getCollection('suppliers');
+    $suppliersCol->insertOne([
+        'legacy_id' => null,
+        'name' => $name,
+        'trade' => $trade !== '' ? $trade : null,
+        'contact_name' => $contactName !== '' ? $contactName : null,
+        'phone' => $phone !== '' ? $phone : null,
+        'email' => $email !== '' ? $email : null,
+        'is_active' => (int) $isActive,
+        'created_at' => new DateTime(),
+        'updated_at' => new DateTime(),
     ]);
 
-    audit_log($conn, (int) $user->user_id, 'supplier.created', [
+    $supplierId = (string) $suppliersCol->getInsertedId();
+
+    audit_log((int) $user->user_id, 'supplier.created', [
         'entity_type' => 'supplier',
-        'entity_id' => (int) $conn->lastInsertId(),
+        'entity_id' => (string) $supplierId,
     ]);
 
-    security_json_response(200, ["message" => "Supplier saved."]);
+    echo json_encode(["message" => "Supplier created."]);
 }
 
 security_json_response(405, ["message" => "Method not allowed."]);

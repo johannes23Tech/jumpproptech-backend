@@ -8,59 +8,57 @@
 
 require_once __DIR__ . '/security.php';
 
+use MongoDB\BSON\ObjectId;
+
 /**
  * The most relevant lease for a tenant: the active one if present, otherwise
  * the newest version.
  *
  * @return array<string,mixed>|null
  */
-function lease_current(PDO $conn, int $tenantId): ?array
+function lease_current(int $tenantId): ?array
 {
-    $stmt = $conn->prepare(
-        "SELECT l.*, u.unit_number, p.name AS property_name
-         FROM leases l
-         JOIN units u ON l.unit_id = u.id
-         JOIN properties p ON u.property_id = p.id
-         WHERE l.tenant_id = :tenant_id
-         ORDER BY (l.status = 'active') DESC, l.version DESC
-         LIMIT 1"
-    );
-    $stmt->execute([':tenant_id' => $tenantId]);
-    $row = $stmt->fetch(PDO::FETCH_ASSOC);
+    $leasesCol = getCollection('leases');
+    $lease = $leasesCol->findOne([
+        'tenant_id' => $tenantId,
+    ], [
+        'sort' => [('status' === 'active') ? 1 : -1, 'version' => -1],
+    ]);
 
-    return $row ?: null;
+    return $lease ? docToArray($lease) : null;
 }
 
 /**
  * @return array<int,array<string,mixed>>
  */
-function lease_signatures(PDO $conn, int $leaseId): array
+function lease_signatures(int $leaseId): array
 {
-    $stmt = $conn->prepare(
-        'SELECT id, party, signer_name, method, evidence_url, signed_at, created_at
-         FROM lease_signatures
-         WHERE lease_id = :lease_id
-         ORDER BY signed_at ASC'
-    );
-    $stmt->execute([':lease_id' => $leaseId]);
+    $signaturesCol = getCollection('lease_signatures');
+    $cursor = $signaturesCol->find(['lease_id' => $leaseId], ['sort' => ['signed_at' => 1]]);
 
-    return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    return array_map('docToArray', iterator_to_array($cursor));
 }
 
-function lease_next_version(PDO $conn, int $tenantId): int
+function lease_next_version(int $tenantId): int
 {
-    $stmt = $conn->prepare('SELECT COALESCE(MAX(version), 0) + 1 FROM leases WHERE tenant_id = :tenant_id');
-    $stmt->execute([':tenant_id' => $tenantId]);
-
-    return (int) $stmt->fetchColumn();
+    $leasesCol = getCollection('leases');
+    $cursor = $leasesCol->find(
+        ['tenant_id' => $tenantId],
+        ['sort' => ['version' => -1], 'limit' => 1]
+    );
+    $doc = $cursor->current();
+    if (!$doc) {
+        return 1;
+    }
+    $doc = docToArray($doc);
+    return (int) ($doc['version'] ?? 0) + 1;
 }
 
 /**
  * Create the next draft lease version for a tenant. Any currently active lease
  * stays active until the new version is explicitly activated.
  */
-function lease_create_draft(
-    PDO $conn,
+function lease_create_draft_mongo(
     int $tenantId,
     int $unitId,
     string $startDate,
@@ -72,33 +70,39 @@ function lease_create_draft(
     ?string $templateReference = null,
     ?string $notes = null
 ): int {
-    $current = lease_current($conn, $tenantId);
-    $supersedesId = ($current !== null && $current['status'] === 'active') ? (int) $current['id'] : null;
+    $leasesCol = getCollection('leases');
 
-    $stmt = $conn->prepare(
-        "INSERT INTO leases
-            (tenant_id, unit_id, version, status, supersedes_id, title, template_reference,
-             start_date, end_date, monthly_rent, deposit_required, notes, created_by)
-         VALUES
-            (:tenant_id, :unit_id, :version, 'draft', :supersedes_id, :title, :template_reference,
-             :start_date, :end_date, :monthly_rent, :deposit_required, :notes, :created_by)"
-    );
-    $stmt->execute([
-        ':tenant_id' => $tenantId,
-        ':unit_id' => $unitId,
-        ':version' => lease_next_version($conn, $tenantId),
-        ':supersedes_id' => $supersedesId,
-        ':title' => $title !== null && $title !== '' ? $title : null,
-        ':template_reference' => $templateReference !== null && $templateReference !== '' ? $templateReference : null,
-        ':start_date' => $startDate,
-        ':end_date' => $endDate,
-        ':monthly_rent' => $monthlyRent,
-        ':deposit_required' => $depositRequired,
-        ':notes' => $notes !== null && $notes !== '' ? $notes : null,
-        ':created_by' => $createdBy,
+    $current = lease_current($tenantId);
+    $supersedesId = ($current !== null && $current['status'] === 'active') ? (int) ($current['legacy_id'] ?? 0) : null;
+
+    $doc = [
+        'legacy_id' => null,
+        'tenant_id' => $tenantId,
+        'unit_id' => $unitId,
+        'version' => lease_next_version($tenantId),
+        'status' => 'draft',
+        'supersedes_id' => $supersedesId,
+        'title' => $title !== null && $title !== '' ? $title : null,
+        'template_reference' => $templateReference !== null && $templateReference !== '' ? $templateReference : null,
+        'start_date' => $startDate,
+        'end_date' => $endDate,
+        'monthly_rent' => $monthlyRent,
+        'deposit_required' => $depositRequired,
+        'notes' => $notes !== null && $notes !== '' ? $notes : null,
+        'created_by' => $createdBy,
+        'created_at' => new DateTime(),
+        'updated_at' => new DateTime(),
+    ];
+
+    $result = $leasesCol->insertOne($doc);
+    $leaseId = (string) $result->getInsertedId();
+
+    $leasesCol->updateOne(
+        ['_id' => $result->getInsertedId()],
+        ['$set' => ['legacy_id' => (int) $result->getInsertedId()]]
     ]);
 
-    return (int) $conn->lastInsertId();
+    return (int) $result->getInsertedId();
 }
 
 /**
@@ -108,37 +112,42 @@ function lease_create_draft(
  *
  * @return array{required:float,received:float,deductions:float,refunds:float,adjustments:float,balance:float,status:string}
  */
-function deposit_summary(PDO $conn, int $tenantId): array
+function deposit_summary(int $tenantId): array
 {
+    $depositsCol = getCollection('deposit_transactions');
+    $tenantsCol = getCollection('tenants');
+    $leasesCol = getCollection('leases');
+
     $required = 0.0;
 
-    $lease = lease_current($conn, $tenantId);
+    $lease = lease_current($tenantId);
     if ($lease !== null && $lease['status'] !== 'draft') {
-        $required = (float) $lease['deposit_required'];
+        $required = (float) ($lease['deposit_required'] ?? 0.0);
     }
 
     if ($required <= 0.0) {
-        $stmt = $conn->prepare('SELECT deposit FROM tenants WHERE id = :id LIMIT 1');
-        $stmt->execute([':id' => $tenantId]);
-        $required = (float) ($stmt->fetchColumn() ?: 0.0);
+        $tenantDoc = $tenantsCol->findOne(['legacy_id' => $tenantId]);
+        if ($tenantDoc) {
+            $required = (float) ($tenantDoc['monthly_rent'] ?? 0.0);
+        }
     }
 
-    $stmt = $conn->prepare(
-        "SELECT
-            COALESCE(SUM(CASE WHEN type = 'received' THEN amount ELSE 0 END), 0) AS received,
-            COALESCE(SUM(CASE WHEN type = 'deduction' THEN amount ELSE 0 END), 0) AS deductions,
-            COALESCE(SUM(CASE WHEN type = 'refund' THEN amount ELSE 0 END), 0) AS refunds,
-            COALESCE(SUM(CASE WHEN type = 'adjustment' THEN amount ELSE 0 END), 0) AS adjustments
-         FROM deposit_transactions
-         WHERE tenant_id = :tenant_id"
-    );
-    $stmt->execute([':tenant_id' => $tenantId]);
-    $totals = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+    $stats = $depositsCol->aggregate([
+        ['$match' => ['tenant_id' => $tenantId]],
+        ['$group' => [
+            '_id' => null,
+            'received' => ['$sum' => ['$cond' => ['$eq' => ['$type', 'received'], '$amount', 0]]],
+            'deductions' => ['$sum' => ['$cond' => ['$eq' => ['$type', 'deduction'], '$amount', 0]]],
+            'refunds' => ['$sum' => ['$cond' => ['$eq' => ['$type', 'refund'], '$amount', 0]]],
+            'adjustments' => ['$sum' => ['$cond' => ['$eq' => ['$type', 'adjustment'], '$amount', 0]]],
+        ]],
+    ]);
 
-    $received = (float) ($totals['received'] ?? 0);
-    $deductions = (float) ($totals['deductions'] ?? 0);
-    $refunds = (float) ($totals['refunds'] ?? 0);
-    $adjustments = (float) ($totals['adjustments'] ?? 0);
+    $statsDoc = $stats->current() ?: [];
+    $received = (float) ($statsDoc['received'] ?? 0);
+    $deductions = (float) ($statsDoc['deductions'] ?? 0);
+    $refunds = (float) ($statsDoc['refunds'] ?? 0);
+    $adjustments = (float) ($statsDoc['adjustments'] ?? 0);
     $balance = round($received + $adjustments - $deductions - $refunds, 2);
 
     if ($required <= 0.0 && $received <= 0.0 && $deductions <= 0.0 && $refunds <= 0.0) {
@@ -165,15 +174,13 @@ function deposit_summary(PDO $conn, int $tenantId): array
 /**
  * @return array<int,array<string,mixed>>
  */
-function deposit_transactions(PDO $conn, int $tenantId): array
+function deposit_transactions(int $tenantId): array
 {
-    $stmt = $conn->prepare(
-        'SELECT id, tenant_id, lease_id, type, amount, method, reference, notes, recorded_by, recorded_at
-         FROM deposit_transactions
-         WHERE tenant_id = :tenant_id
-         ORDER BY recorded_at DESC, id DESC'
+    $depositsCol = getCollection('deposit_transactions');
+    $cursor = $depositsCol->find(
+        ['tenant_id' => $tenantId],
+        ['sort' => ['recorded_at' => -1, 'legacy_id' => -1]]
     );
-    $stmt->execute([':tenant_id' => $tenantId]);
 
-    return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    return array_map('docToArray', iterator_to_array($cursor));
 }
