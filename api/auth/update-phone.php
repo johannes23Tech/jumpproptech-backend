@@ -53,7 +53,7 @@ $existing = $usersCol->findOne([
 ]);
 if ($existing) {
     security_json_response(409, ['message' => 'This phone number is already in use.']);
-});
+}
 
 // Rate limit per IP
 $ip = security_client_ip();

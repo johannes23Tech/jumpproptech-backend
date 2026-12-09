@@ -128,19 +128,21 @@ $frontendUrl = getenv('FRONTEND_URL') ?: 'http://localhost:5173';
 $verifyEmailUrl = $frontendUrl . '/verify-email?token=' . urlencode($emailVerifyToken);
 
 $emailSubject = 'Verify your email address - Jump PropTech';
+$userFullNameEscaped = htmlspecialchars($fullName);
+$verifyEmailUrlEscaped = htmlspecialchars($verifyEmailUrl);
 $emailBody = <<<HTML
 <!DOCTYPE html>
 <html>
 <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
     <div style="max-width: 600px; margin: 40px auto; padding: 20px; background: #ffffff; border-radius: 8px; border: 1px solid #e5e5e5;">
         <h2 style="color: #c5a059;">Verify Your Email Address</h2>
-        <p>Hello <strong>{htmlspecialchars($fullName)}</strong>,</p>
+        <p>Hello <strong>$userFullNameEscaped</strong>,</p>
         <p>Thank you for registering with Jump PropTech. Please verify your email address by clicking the button below:</p>
         <p style="text-align: center; margin: 30px 0;">
-            <a href="{htmlspecialchars($verifyEmailUrl)}" style="background-color: #c5a059; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 4px; font-weight: bold;">Verify Email</a>
+            <a href="$verifyEmailUrlEscaped" style="background-color: #c5a059; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 4px; font-weight: bold;">Verify Email</a>
         </p>
         <p>Or copy and paste this link into your browser:</p>
-        <p style="word-break: break-all; color: #666; font-size: 14px;">{htmlspecialchars($verifyEmailUrl)}</p>
+        <p style="word-break: break-all; color: #666; font-size: 14px;">$verifyEmailUrlEscaped</p>
         <p>This link will expire in 24 hours.</p>
         <p>If you didn't create an account with Jump PropTech, please ignore this email.</p>
         <hr style="border: none; border-top: 1px solid #e5e5e5; margin: 20px 0;">
