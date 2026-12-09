@@ -15,7 +15,10 @@ COPY deploy/nginx-security.conf /etc/nginx/snippets/jumpproptech-security.conf
 # Ensure the certificate has the correct read permissions
 RUN chmod 644 DigiCertGlobalRootG2.crt.pem
 
-# Install PHP dependencies (ext-mongodb is pre-installed on the Render image)
-RUN composer install --no-interaction --no-scripts --no-suggest --ignore-platform-req=ext-mongodb
+# Install MongoDB PHP extension
+RUN pecl install mongodb && docker-php-ext-enable mongodb
+
+# Install PHP dependencies
+RUN composer install --no-interaction --no-scripts --no-suggest
 
 EXPOSE 80
