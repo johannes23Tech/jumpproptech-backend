@@ -41,7 +41,7 @@ if ($method === 'GET') {
         $unitNumber = '';
         $propertyName = '';
         if (isset($tenant['unit_id'])) {
-            $unit = $unitsCol->findOne(['_id' => $tenant['unit_id']]);
+            $unit = $unitsCol->findOne(['legacy_id' => $tenant['unit_id']]);
             if ($unit) {
                 $unit = docToArray($unit);
                 $unitNumber = $unit['unit_number'] ?? '';
@@ -84,13 +84,13 @@ if ($method === 'POST') {
         security_json_response(400, ['message' => 'Invalid request body.']);
     }
 
-    $tenantId = strToObjectId($data->tenant_id ?? '');
+    $tenantId = to_legacy_id($data->tenant_id ?? null);
     if (!$tenantId) {
         security_json_response(400, ['message' => 'A valid tenant is required.']);
     }
 
     $tenantsCol = getCollection('tenants');
-    $tenant = $tenantsCol->findOne(['_id' => $tenantId]);
+    $tenant = $tenantsCol->findOne(['legacy_id' => $tenantId]);
     if (!$tenant) {
         security_json_response(404, ['message' => 'Tenant not found.']);
     }
@@ -116,7 +116,7 @@ if ($method === 'POST') {
     $reference = security_clean_text($data->reference ?? '', 100);
     $notes = security_clean_text($data->notes ?? '', 2000);
 
-    $leaseId = strToObjectId($data->lease_id ?? '');
+    $leaseId = to_legacy_id($data->lease_id ?? null);
     if (!$leaseId) {
         $leaseId = null;
     }
@@ -131,9 +131,7 @@ if ($method === 'POST') {
         }
     }
 
-    $depositsCol = getCollection('deposit_transactions');
-    $result = $depositsCol->insertOne([
-        'legacy_id' => null,
+    $insert = db_insert('deposit_transactions', [
         'tenant_id' => $tenantId,
         'lease_id' => $leaseId,
         'type' => $type,
@@ -145,21 +143,17 @@ if ($method === 'POST') {
         'recorded_at' => new DateTime(),
     ]);
 
-    $transactionId = (string) $result->getInsertedId();
-    $depositsCol->updateOne(
-        ['_id' => $result->getInsertedId()],
-        ['$set' => ['legacy_id' => (int) $result->getInsertedId()]]
-    );
+    $transactionId = (int) $insert['id'];
 
     audit_log((int) $user->user_id, 'deposit.' . $type, [
         'entity_type' => 'tenant',
-        'entity_id' => (int) $tenantId,
-        'meta' => ['amount' => $amount, 'method' => $methodName ?: null, 'transaction_id' => (string) $result->getInsertedId()],
+        'entity_id' => $tenantId,
+        'meta' => ['amount' => $amount, 'method' => $methodName ?: null, 'transaction_id' => $transactionId],
     ]);
 
     security_json_response(201, [
         'message' => 'Deposit movement recorded.',
-        'id' => (int) $result->getInsertedId(),
+        'id' => $transactionId,
         'summary' => deposit_summary((int) $tenantId),
     ]);
 }

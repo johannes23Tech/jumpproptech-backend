@@ -57,23 +57,22 @@ if ($method === 'POST') {
 
     // Support delete action
     if (isset($data->action) && $data->action === 'delete') {
-        $id = strToObjectId($data->id ?? '');
+        $id = to_legacy_id($data->id ?? null);
         if (!$id) {
             security_json_response(400, ["message" => "A valid contract form id is required."]);
         }
 
-        $contractFormsCol = getCollection('contract_forms');
-        $contractFormsCol->deleteOne(['_id' => $id]);
+        getCollection('contract_forms')->deleteOne(['legacy_id' => $id]);
 
         audit_log((int) $user->user_id, 'contract_form.deleted', [
             'entity_type' => 'contract_form',
-            'entity_id' => (string) $id,
+            'entity_id' => $id,
         ]);
         json_out(["message" => "Contract form deleted."]);
         exit();
     }
 
-    $unitId = strToObjectId($data->unit_id ?? '');
+    $unitId = to_legacy_id($data->unit_id ?? null);
     $googleFormUrl = security_clean_text($data->google_form_url ?? '', 500);
     $title = security_clean_text($data->title ?? '', 200);
     $description = security_clean_text($data->description ?? '', 500);
@@ -91,13 +90,11 @@ if ($method === 'POST') {
     }
 
     $unitsCol = getCollection('units');
-    if (!$unitsCol->findOne(['_id' => $unitId])) {
+    if (!$unitsCol->findOne(['legacy_id' => $unitId])) {
         security_json_response(404, ["message" => "Unit not found."]);
     }
 
-    $contractFormsCol = getCollection('contract_forms');
-    $result = $contractFormsCol->insertOne([
-        'legacy_id' => null,
+    $insert = db_insert('contract_forms', [
         'unit_id' => $unitId,
         'lease_contract_id' => null,
         'google_form_url' => $googleFormUrl,
@@ -106,19 +103,17 @@ if ($method === 'POST') {
         'contract_reference' => $contractReference !== '' ? $contractReference : null,
         'is_active' => (bool) $isActive,
         'created_by' => (int) $user->user_id,
-        'created_at' => new DateTime(),
-        'updated_at' => new DateTime(),
     ]);
 
-    $formId = (string) $result->getInsertedId();
+    $formId = (int) $insert['id'];
 
     audit_log((int) $user->user_id, 'contract_form.created', [
         'entity_type' => 'contract_form',
-        'entity_id' => (string) $formId,
-        'meta' => ['unit_id' => (string) $unitId, 'title' => $title],
+        'entity_id' => $formId,
+        'meta' => ['unit_id' => $unitId, 'title' => $title],
     ]);
 
-    security_json_response(201, ["message" => "Contract form created.", "id" => (int) $result->getInsertedId()]);
+    security_json_response(201, ["message" => "Contract form created.", "id" => $formId]);
 }
 
 security_json_response(405, ["message" => "Method not allowed."]);

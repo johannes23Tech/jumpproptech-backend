@@ -55,28 +55,24 @@ if ($method === 'POST') {
         security_json_response(400, ["message" => "Invalid approval status."]);
     }
 
-    $contractsCol = getCollection('lease_contract_templates');
-    $result = $contractsCol->insertOne([
-        'legacy_id' => null,
+    $insert = db_insert('lease_contract_templates', [
         'name' => $name,
         'template_type' => $templateType,
         'content' => $content,
         'approval_status' => $approvalStatus,
         'is_default' => $isDefault,
         'created_by' => (int) $user->user_id,
-        'created_at' => new DateTime(),
-        'updated_at' => new DateTime(),
     ]);
 
-    $templateId = (string) $result->getInsertedId();
+    $templateId = (int) $insert['id'];
 
     audit_log((int) $user->user_id, 'contract_template.created', [
         'entity_type' => 'lease_contract_template',
-        'entity_id' => (string) $templateId,
+        'entity_id' => $templateId,
         'meta' => ['name' => $name, 'template_type' => $templateType],
     ]);
 
-    security_json_response(201, ["message" => "Contract template created.", "id" => (int) $templateId]);
+    security_json_response(201, ["message" => "Contract template created.", "id" => $templateId]);
 }
 
 security_json_response(405, ["message" => "Method not allowed."]);

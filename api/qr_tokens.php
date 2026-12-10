@@ -19,7 +19,7 @@ if ($method === 'GET') {
     $qrTokensCol = getCollection('qr_tokens');
     $unitsCol = getCollection('units');
 
-    $unitId = strToObjectId($_GET['unit_id'] ?? null);
+    $unitId = to_legacy_id($_GET['unit_id'] ?? null);
 
     $filter = [];
     if ($unitId) {
@@ -34,7 +34,7 @@ if ($method === 'GET') {
 
         $unitNumber = '';
         if (isset($t['unit_id'])) {
-            $unitDoc = $unitsCol->findOne(['_id' => $t['unit_id']]);
+            $unitDoc = $unitsCol->findOne(['legacy_id' => (int) $t['unit_id']]);
             if ($unitDoc) {
                 $unitDoc = docToArray($unitDoc);
                 $unitNumber = $unitDoc['unit_number'] ?? '';
@@ -59,26 +59,26 @@ if ($method === 'POST') {
 
     // Support revoke action
     if (isset($data->action) && $data->action === 'revoke') {
-        $id = strToObjectId($data->id ?? '');
+        $id = to_legacy_id($data->id ?? null);
         if (!$id) {
             security_json_response(400, ["message" => "A valid QR token id is required."]);
         }
 
         $qrTokensCol = getCollection('qr_tokens');
         $qrTokensCol->updateOne(
-            ['_id' => $id],
+            ['legacy_id' => $id],
             ['$set' => ['revoked_at' => new DateTime(), 'revoked_by' => (int) $user->user_id]]
         );
 
         audit_log((int) $user->user_id, 'qr_token.revoked', [
             'entity_type' => 'qr_token',
-            'entity_id' => (string) $id,
+            'entity_id' => $id,
         ]);
         json_out(["message" => "QR token revoked."]);
         exit();
     }
 
-    $unitId = strToObjectId($data->unit_id ?? '');
+    $unitId = to_legacy_id($data->unit_id ?? null);
     $expiresInDays = isset($data->expires_in_days) ? filter_var($data->expires_in_days, FILTER_VALIDATE_INT) : null;
     $route = security_clean_text($data->route ?? '', 100);
 
@@ -87,7 +87,7 @@ if ($method === 'POST') {
     }
 
     $unitsCol = getCollection('units');
-    if (!$unitsCol->findOne(['_id' => $unitId])) {
+    if (!$unitsCol->findOne(['legacy_id' => $unitId])) {
         security_json_response(404, ["message" => "Unit not found."]);
     }
 
@@ -97,38 +97,28 @@ if ($method === 'POST') {
         $expiresAt = (new DateTime())->modify('+' . $expiresInDays . ' days');
     }
 
-    $qrTokensCol = getCollection('qr_tokens');
-    $result = $qrTokensCol->insertOne([
-        'legacy_id' => null,
+    $frontendUrl = getenv('FRONTEND_URL') ?: 'https://jumpproptech-frontend.vercel.app';
+    $qrUrl = $frontendUrl . '/apply-unit/' . $token;
+
+    $insert = db_insert('qr_tokens', [
         'unit_id' => $unitId,
         'token_hash' => hash('sha256', $token),
         'expires_at' => $expiresAt,
         'revoked_at' => null,
         'used_at' => null,
         'route' => $route !== '' ? $route : null,
+        'url' => $qrUrl,
         'created_by' => (int) $user->user_id,
-        'created_at' => new DateTime(),
-        'updated_at' => new DateTime(),
     ]);
 
-    $qrId = (string) $result->getInsertedId();
-
-    // Generate the public URL
-    $frontendUrl = getenv('FRONTEND_URL') ?: 'https://jumpproptech-frontend.vercel.app';
-    $qrUrl = $frontendUrl . '/apply-unit/' . $token;
-
-    $qrTokensCol->updateOne(
-        ['_id' => $result->getInsertedId()],
-        ['$set' => ['legacy_id' => (int) $result->getInsertedId(), 'route' => $route, 'url' => $qrUrl]]
-    );
-
+    $qrId = (int) $insert['id'];
     audit_log((int) $user->user_id, 'qr_token.created', [
         'entity_type' => 'qr_token',
-        'entity_id' => (string) $result->getInsertedId(),
-        'meta' => ['unit_id' => (string) $unitId, 'route' => $route],
+        'entity_id' => $qrId,
+        'meta' => ['unit_id' => $unitId, 'route' => $route],
     ]);
 
-    security_json_response(201, ["message" => "QR token created.", "id" => (int) $result->getInsertedId(), "url" => $qrUrl, "token" => $token]);
+    security_json_response(201, ["message" => "QR token created.", "id" => $qrId, "url" => $qrUrl, "token" => $token]);
 }
 
 security_json_response(405, ["message" => "Method not allowed."]);

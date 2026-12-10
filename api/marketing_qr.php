@@ -27,7 +27,7 @@ if ($method === 'GET') {
 
         $propName = '';
         if (isset($q['property_id'])) {
-            $prop = $propertiesCol->findOne(['_id' => $q['property_id']]);
+            $prop = $propertiesCol->findOne(['legacy_id' => $q['property_id']]);
             if ($prop) {
                 $prop = docToArray($prop);
                 $propName = $prop['name'] ?? '';
@@ -52,14 +52,14 @@ if ($method === 'POST') {
 
     // Support revoke action
     if (isset($data->action) && $data->action === 'revoke') {
-        $id = strToObjectId($data->id ?? '');
+        $id = to_legacy_id($data->id ?? null);
         if (!$id) {
             security_json_response(400, ["message" => "A valid QR code id is required."]);
         }
 
         $marketingQrCol = getCollection('marketing_qr_codes');
         $marketingQrCol->updateOne(
-            ['_id' => $id],
+            ['legacy_id' => $id],
             ['$set' => ['is_active' => false, 'revoked_at' => new DateTime()]]
         );
 
@@ -71,7 +71,7 @@ if ($method === 'POST') {
         exit();
     }
 
-    $propertyId = strToObjectId($data->property_id ?? '');
+    $propertyId = to_legacy_id($data->property_id ?? null);
     $label = security_clean_text($data->label ?? '', 150);
     $expiresInDays = isset($data->expires_in_days) ? filter_var($data->expires_in_days, FILTER_VALIDATE_INT) : null;
 
@@ -83,7 +83,7 @@ if ($method === 'POST') {
     }
 
     $propertiesCol = getCollection('properties');
-    if (!$propertiesCol->findOne(['_id' => $propertyId])) {
+    if (!$propertiesCol->findOne(['legacy_id' => $propertyId])) {
         security_json_response(404, ["message" => "Property not found."]);
     }
 
@@ -94,37 +94,28 @@ if ($method === 'POST') {
     }
 
     $marketingQrCol = getCollection('marketing_qr_codes');
-    $result = $marketingQrCol->insertOne([
-        'legacy_id' => null,
+    $frontendUrl = getenv('FRONTEND_URL') ?: 'https://jumpproptech-frontend.vercel.app';
+    $url = $frontendUrl . '/apply-units?token=' . $token;
+
+    $insert = db_insert('marketing_qr_codes', [
         'property_id' => $propertyId,
         'token' => $token,
-        'url' => null,
+        'url' => $url,
         'label' => $label,
         'expires_at' => $expiresAt,
         'is_active' => true,
         'created_by' => (int) $user->user_id,
-        'created_at' => new DateTime(),
-        'updated_at' => new DateTime(),
     ]);
 
-    $qrId = (string) $result->getInsertedId();
-
-    // Generate the public URL
-    $frontendUrl = getenv('FRONTEND_URL') ?: 'https://jumpproptech-frontend.vercel.app';
-    $url = $frontendUrl . '/apply-units?token=' . $token;
-
-    $marketingQrCol->updateOne(
-        ['_id' => $result->getInsertedId()],
-        ['$set' => ['url' => $url, 'legacy_id' => (int) $result->getInsertedId()]]
-    );
+    $qrId = (int) $insert['id'];
 
     audit_log((int) $user->user_id, 'marketing_qr.created', [
         'entity_type' => 'marketing_qr',
-        'entity_id' => (string) $result->getInsertedId(),
-        'meta' => ['property_id' => (string) $propertyId, 'label' => $label],
+        'entity_id' => $qrId,
+        'meta' => ['property_id' => $propertyId, 'label' => $label],
     ]);
 
-    security_json_response(201, ["message" => "Marketing QR created.", "id" => (int) $result->getInsertedId(), "url" => $url, "token" => $token]);
+    security_json_response(201, ["message" => "Marketing QR created.", "id" => $qrId, "url" => $url, "token" => $token]);
 }
 
 security_json_response(405, ["message" => "Method not allowed."]);

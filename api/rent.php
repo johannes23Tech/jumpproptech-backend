@@ -194,13 +194,13 @@ if ($method === 'POST') {
         }
         permission_require($actor, 'payments.reconcile');
 
-        $tenantId = strToObjectId($data->tenant_id ?? '');
+        $tenantId = to_legacy_id($data->tenant_id ?? null);
         if (!$tenantId) {
             security_json_response(400, ["message" => "A valid tenant is required."]);
         }
 
         $tenantsCol = getCollection('tenants');
-        $tenant = $tenantsCol->findOne(['_id' => $tenantId]);
+        $tenant = $tenantsCol->findOne(['legacy_id' => $tenantId]);
         if (!$tenant || empty($tenant['unit_id'])) {
             security_json_response(404, ["message" => "Tenant not found or not linked to a unit."]);
         }
@@ -230,12 +230,12 @@ if ($method === 'POST') {
         security_json_response(200, ["message" => "Rent obligations generated.", "created" => $created]);
     }
 
-    $rentId = strToObjectId($data->id ?? '');
+    $rentId = to_legacy_id($data->id ?? null);
     if (!$rentId) {
         security_json_response(400, ["message" => "A valid rent record id is required."]);
     }
 
-    $record = $rentCol->findOne(['_id' => $rentId]);
+    $record = $rentCol->findOne(['legacy_id' => $rentId]);
     if (!$record) {
         security_json_response(404, ["message" => "Rent record not found."]);
     }
@@ -283,9 +283,7 @@ if ($method === 'POST') {
 
         $reference = security_clean_text($data->reference ?? '', 100);
 
-        $rentsCol = getCollection('rent_payments');
-        $result = $rentsCol->insertOne([
-            'legacy_id' => null,
+        $insert = db_insert('rent_payments', [
             'rent_record_id' => (int) $record['legacy_id'],
             'tenant_id' => (int) $record['tenant_id'],
             'method' => 'eft',
@@ -297,13 +295,8 @@ if ($method === 'POST') {
             'submitted_at' => new DateTime(),
         ]);
 
-        $rentsCol->updateOne(
-            ['_id' => $result->getInsertedId()],
-            ['$set' => ['legacy_id' => 0]]
-        );
-
         $rentCol->updateOne(
-            ['_id' => $rentId],
+            ['legacy_id' => (int) $record['legacy_id']],
             ['$set' => ['status' => 'Submitted', 'updated_at' => new DateTime()]]
         );
 
@@ -338,7 +331,7 @@ if ($method === 'POST') {
                 'method' => 'eft',
                 'status' => 'submitted',
             ], ['sort' => ['created_at' => -1]]);
-            $paymentId = $proof ? (string) $proof->getInsertedId() : null;
+            $paymentId = $proof ? (int) ($proof['legacy_id'] ?? 0) : null;
         }
 
         if ((string) $record['status'] === 'Paid') {
@@ -359,7 +352,7 @@ if ($method === 'POST') {
         if ($paymentId !== null) {
             $rentsCol = getCollection('rent_payments');
             $rentsCol->updateOne(
-                ['_id' => new ObjectId($paymentId)],
+                ['legacy_id' => $paymentId],
                 ['$set' => ['receipt_id' => $receipt['id']]]
             );
         }
@@ -403,9 +396,7 @@ if ($method === 'POST') {
             security_json_response(409, ["message" => 'This rent record has already been paid.']);
         }
 
-        $rentsCol = getCollection('rent_payments');
-        $result = $rentsCol->insertOne([
-            'legacy_id' => null,
+        $insert = db_insert('rent_payments', [
             'rent_record_id' => (int) $record['legacy_id'],
             'tenant_id' => (int) $record['tenant_id'],
             'method' => $methodRaw,
@@ -418,17 +409,17 @@ if ($method === 'POST') {
             'verified_at' => new DateTime(),
         ]);
 
-        $paymentId = (string) $result->getInsertedId();
+        $paymentId = (int) $insert['id'];
 
         $receiptNumber = 'RCPT-' . date('Ymd') . '-' . str_pad((string) $paymentId, 6, '0', STR_PAD_LEFT);
 
-        $rentsCol->updateOne(
-            ['_id' => new ObjectId($paymentId)],
+        getCollection('rent_payments')->updateOne(
+            ['legacy_id' => $paymentId],
             ['$set' => ['receipt_id' => $receiptNumber]]
         );
 
         $rentCol->updateOne(
-            ['_id' => $rentId],
+            ['legacy_id' => $rentId],
             ['$set' => ['status' => 'Paid', 'updated_at' => new DateTime()]]
         );
 
@@ -448,7 +439,7 @@ if ($method === 'POST') {
         security_json_response(200, [
             'message' => 'Card machine payment recorded.',
             'receipt_number' => $receiptNumber,
-            'receipt_id' => (string) $paymentId,
+            'receipt_id' => $paymentId,
             'method' => $methodRaw,
             'amount' => $amount,
         ]);
@@ -474,10 +465,10 @@ if ($method === 'POST') {
             security_json_response(409, ["message" => 'There is no EFT proof awaiting verification for this record.']);
         }
 
-        $paymentId = (string) $proof->getInsertedId();
+        $paymentId = (int) ($proof['legacy_id'] ?? 0);
 
         $rentsCol->updateOne(
-            ['_id' => new ObjectId($paymentId)],
+            ['legacy_id' => $paymentId],
             ['$set' => [
                 'status' => 'rejected',
                 'rejection_reason' => $reason,
@@ -487,14 +478,14 @@ if ($method === 'POST') {
         );
 
         $rentCol->updateOne(
-            ['_id' => $rentId],
+            ['legacy_id' => $rentId],
             ['$set' => ['status' => 'Rejected', 'updated_at' => new DateTime()]]
         );
 
         audit_log((int) $user->user_id, 'rent.eft_rejected', [
             'entity_type' => 'rent_record',
             'entity_id' => (int) $record['legacy_id'],
-            'meta' => ['payment_id' => (string) $paymentId, 'reason' => $reason],
+            'meta' => ['payment_id' => $paymentId, 'reason' => $reason],
         ]);
 
         security_json_response(200, ["message" => 'Proof of payment rejected.']);
@@ -519,10 +510,10 @@ if ($method === 'POST') {
             security_json_response(409, ["message" => 'There is no verified payment to reverse for this record.']);
         }
 
-        $paymentId = (string) $verified->getInsertedId();
+        $paymentId = (int) ($verified['legacy_id'] ?? 0);
 
         $rentsCol->updateOne(
-            ['_id' => new ObjectId($paymentId)],
+            ['legacy_id' => $paymentId],
             ['$set' => [
                 'status' => 'reversed',
                 'reversed_by' => (int) $user->user_id,
@@ -534,7 +525,7 @@ if ($method === 'POST') {
         if (!empty($verified['receipt_id'])) {
             $receiptsCol = getCollection('receipts');
             $receiptsCol->updateOne(
-                ['_id' => new ObjectId($verified['receipt_id'])],
+                ['legacy_id' => (int) $verified['receipt_id']],
                 ['$set' => [
                     'status' => 'voided',
                     'voided_by' => (int) $user->user_id,
@@ -545,7 +536,7 @@ if ($method === 'POST') {
         }
 
         $rentCol->updateOne(
-            ['_id' => $rentId],
+            ['legacy_id' => $rentId],
             ['$set' => [
                 'status' => 'Reversed',
                 'payment_method' => null,

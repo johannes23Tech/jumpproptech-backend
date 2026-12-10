@@ -37,7 +37,7 @@ if ($method === 'GET') {
         }
 
         if (isset($e['supplier_id']) && $e['supplier_id']) {
-            $sup = $suppliersCol->findOne(['_id' => $e['supplier_id']]);
+            $sup = $suppliersCol->findOne(['legacy_id' => $e['supplier_id']]);
             if ($sup) {
                 $sup = docToArray($sup);
                 $e['supplier_name'] = $sup['name'] ?? '';
@@ -102,7 +102,7 @@ if ($method === 'POST') {
 
     // STAFF: Approve or reject a pending expense (one-manager approval).
     if (isset($data->action) && is_string($data->action) && in_array($data->action, ['approve', 'reject', 'reverse'], true)) {
-        $expenseId = strToObjectId($data->expense_id ?? '');
+        $expenseId = to_legacy_id($data->expense_id ?? null);
         if (!$expenseId) {
             security_json_response(400, ["message" => "A valid expense id is required."]);
         }
@@ -111,7 +111,7 @@ if ($method === 'POST') {
             permission_require($actor, 'expenses.approve');
 
             $expensesCol = getCollection('expenses');
-            $expense = $expensesCol->findOne(['_id' => $expenseId]);
+            $expense = $expensesCol->findOne(['legacy_id' => $expenseId]);
 
             if (!$expense) {
                 security_json_response(404, ["message" => "Expense not found."]);
@@ -151,7 +151,7 @@ if ($method === 'POST') {
         permission_require($actor, $permission);
 
         $expensesCol = getCollection('expenses');
-        $expense = $expensesCol->findOne(['_id' => $expenseId]);
+        $expense = $expensesCol->findOne(['legacy_id' => $expenseId]);
 
         if (!$expense) {
             security_json_response(404, ["message" => "Expense not found."]);
@@ -191,8 +191,8 @@ if ($method === 'POST') {
     // STAFF: Submit a new expense (starts as pending, needs one-manager approval).
     permission_require($actor, 'expenses.submit');
 
-    $propertyId = strToObjectId($data->property_id ?? '');
-    $supplierId = empty($data->supplier_id) ? null : strToObjectId($data->supplier_id ?? '');
+    $propertyId = to_legacy_id($data->property_id ?? null);
+    $supplierId = empty($data->supplier_id) ? null : to_legacy_id($data->supplier_id ?? null);
     $amount = filter_var($data->amount ?? null, FILTER_VALIDATE_FLOAT);
     $category = security_clean_text($data->category ?? '', 50);
     $description = security_clean_text($data->description ?? '', 2000);
@@ -219,7 +219,7 @@ if ($method === 'POST') {
 
     // The property must exist in the company register.
     $propertiesCol = getCollection('properties');
-    $property = $propertiesCol->findOne(['_id' => $propertyId]);
+    $property = $propertiesCol->findOne(['legacy_id' => $propertyId]);
     if (!$property) {
         security_json_response(404, ["message" => "Property not found."]);
     }
@@ -232,15 +232,13 @@ if ($method === 'POST') {
     // Supplier must exist if provided.
     if ($supplierId !== null) {
         $suppliersCol = getCollection('suppliers');
-        $supplierCheck = $suppliersCol->findOne(['_id' => $supplierId, 'is_active' => 1]);
+        $supplierCheck = $suppliersCol->findOne(['legacy_id' => $supplierId, 'is_active' => 1]);
         if (!$supplierCheck) {
             security_json_response(404, ["message" => "Supplier not found or inactive."]);
         }
     }
 
-    $expensesCol = getCollection('expenses');
-    $expensesCol->insertOne([
-        'legacy_id' => null,
+    $insert = db_insert('expenses', [
         'owner_id' => $ownerId,
         'property_id' => $propertyId,
         'supplier_id' => $supplierId,
@@ -251,16 +249,14 @@ if ($method === 'POST') {
         'attachment_url' => $attachmentUrl,
         'approval_status' => 'pending',
         'created_by' => (int) $user->user_id,
-        'created_at' => new DateTime(),
-        'updated_at' => new DateTime(),
     ]);
 
-    $expenseId = (string) $expensesCol->getInsertedId();
+    $expenseId = (int) $insert['id'];
 
     audit_log((int) $user->user_id, 'expense.created', [
         'entity_type' => 'expense',
-        'entity_id' => (string) $expenseId,
-        'meta' => ['property_id' => (string) $propertyId, 'amount' => $amount, 'supplier_id' => $supplierId ? (string) $supplierId : null],
+        'entity_id' => $expenseId,
+        'meta' => ['property_id' => $propertyId, 'amount' => $amount, 'supplier_id' => $supplierId ?: null],
     ]);
 
     security_json_response(200, ["message" => "Expense submitted for approval."]);

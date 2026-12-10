@@ -54,8 +54,8 @@ if ($method === 'POST') {
         security_json_response(400, ["message" => "Invalid request body."]);
     }
 
-    $tenantId = strToObjectId($data->tenant_id ?? '');
-    $unitId = strToObjectId($data->unit_id ?? '');
+    $tenantId = to_legacy_id($data->tenant_id ?? null);
+    $unitId = to_legacy_id($data->unit_id ?? null);
     $type = security_clean_text($data->type ?? '', 20);
     $notes = security_clean_text($data->notes ?? '', 2000);
     $status = isset($data->status) ? (string) $data->status : 'draft';
@@ -70,28 +70,24 @@ if ($method === 'POST') {
         security_json_response(400, ["message" => "Invalid inspection status."]);
     }
 
-    $inspectionsCol = getCollection('inspections');
-    $result = $inspectionsCol->insertOne([
-        'legacy_id' => null,
+    $insert = db_insert('inspections', [
         'tenant_id' => $tenantId,
         'unit_id' => $unitId,
         'type' => $type,
         'status' => $status,
         'notes' => $notes !== '' ? $notes : null,
         'created_by' => (int) $user->user_id,
-        'created_at' => new DateTime(),
-        'updated_at' => new DateTime(),
     ]);
 
-    $inspectionId = (string) $result->getInsertedId();
+    $inspectionId = (int) $insert['id'];
 
     audit_log((int) $user->user_id, 'inspection.created', [
         'entity_type' => 'inspection',
-        'entity_id' => (string) $inspectionId,
+        'entity_id' => $inspectionId,
         'meta' => ['type' => $type, 'status' => $status],
     ]);
 
-    security_json_response(201, ["message" => "Inspection created.", "id" => (int) $result->getInsertedId()]);
+    security_json_response(201, ["message" => "Inspection created.", "id" => $inspectionId]);
 }
 
 security_json_response(405, ["message" => "Method not allowed."]);

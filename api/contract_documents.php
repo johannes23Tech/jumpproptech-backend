@@ -57,9 +57,9 @@ if ($method === 'POST') {
         security_json_response(400, ["message" => "Invalid request body."]);
     }
 
-    $unitId = strToObjectId($data->unit_id ?? '');
-    $applicationId = strToObjectId($data->application_id ?? null);
-    $leaseContractId = strToObjectId($data->lease_contract_id ?? null);
+    $unitId = to_legacy_id($data->unit_id ?? null);
+    $applicationId = to_legacy_id($data->application_id ?? null);
+    $leaseContractId = to_legacy_id($data->lease_contract_id ?? null);
     $title = security_clean_text($data->title ?? '', 200);
     $documentUrl = security_clean_text($data->document_url ?? '', 500);
     $contractReference = security_clean_text($data->contract_reference ?? '', 40);
@@ -74,13 +74,11 @@ if ($method === 'POST') {
     }
 
     $unitsCol = getCollection('units');
-    if (!$unitsCol->findOne(['_id' => $unitId])) {
+    if (!$unitsCol->findOne(['legacy_id' => $unitId])) {
         security_json_response(404, ["message" => "Unit not found."]);
     }
 
-    $contractDocsCol = getCollection('contract_documents');
-    $result = $contractDocsCol->insertOne([
-        'legacy_id' => null,
+    $insert = db_insert('contract_documents', [
         'unit_id' => $unitId,
         'application_id' => $applicationId,
         'lease_contract_id' => $leaseContractId,
@@ -90,19 +88,17 @@ if ($method === 'POST') {
         'status' => $status,
         'document_type' => $documentType,
         'created_by' => (int) $user->user_id,
-        'created_at' => new DateTime(),
-        'updated_at' => new DateTime(),
     ]);
 
-    $docId = (string) $result->getInsertedId();
+    $docId = (int) $insert['id'];
 
     audit_log((int) $user->user_id, 'contract_document.created', [
         'entity_type' => 'contract_document',
-        'entity_id' => (string) $docId,
-        'meta' => ['unit_id' => (string) $unitId, 'title' => $title],
+        'entity_id' => $docId,
+        'meta' => ['unit_id' => $unitId, 'title' => $title],
     ]);
 
-    security_json_response(201, ["message" => "Contract document created.", "id" => (int) $result->getInsertedId()]);
+    security_json_response(201, ["message" => "Contract document created.", "id" => $docId]);
 }
 
 security_json_response(405, ["message" => "Method not allowed."]);

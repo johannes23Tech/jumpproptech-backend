@@ -106,29 +106,25 @@ if ($method === 'POST') {
     }
 
     $propertiesCol = getCollection('properties');
-    if (!$propertiesCol->findOne(['_id' => $propertyId])) {
+    if (!$propertiesCol->findOne(['legacy_id' => $propertyId])) {
         security_json_response(404, ["message" => "Property not found."]);
     }
 
-    $budgetsCol = getCollection('budgets');
-    $budgetsCol->insertOne([
-        'legacy_id' => null,
+    $insert = db_insert('budgets', [
         'property_id' => $propertyId,
         'category' => $category,
         'amount' => $amount,
         'period_start' => $periodStart,
         'period_end' => $periodEnd,
         'created_by' => (int) $user->user_id,
-        'created_at' => new DateTime(),
-        'updated_at' => new DateTime(),
     ]);
 
-    $budgetId = (string) $budgetsCol->getInsertedId() ?? '0';
+    $budgetId = (int) $insert['id'];
 
     audit_log((int) $user->user_id, 'budget.created', [
         'entity_type' => 'budget',
-        'entity_id' => (int) $budgetId,
-        'meta' => ['property_id' => (string) $propertyId, 'amount' => $amount],
+        'entity_id' => $budgetId,
+        'meta' => ['property_id' => $propertyId, 'amount' => $amount],
     ]);
 
     security_json_response(200, ["message" => "Budget saved."]);

@@ -62,8 +62,8 @@ if ($method === 'POST') {
         security_json_response(400, ["message" => "Invalid request body."]);
     }
 
-    $tenantId = strToObjectId($data->tenant_id ?? '');
-    $unitId = strToObjectId($data->unit_id ?? '');
+    $tenantId = to_legacy_id($data->tenant_id ?? null);
+    $unitId = to_legacy_id($data->unit_id ?? null);
     $category = security_clean_text($data->category ?? '', 50);
     $description = security_clean_text($data->description ?? '', 2000);
     $priority = security_clean_text($data->priority ?? 'Routine', 20);
@@ -73,9 +73,7 @@ if ($method === 'POST') {
         security_json_response(400, ["message" => "Tenant, unit, category and description are required."]);
     }
 
-    $maintenanceCol = getCollection('maintenance');
-    $result = $maintenanceCol->insertOne([
-        'legacy_id' => null,
+    $insert = db_insert('maintenance', [
         'tenant_id' => $tenantId,
         'unit_id' => $unitId,
         'category' => $category,
@@ -84,19 +82,17 @@ if ($method === 'POST') {
         'photo' => $photo !== '' ? $photo : null,
         'status' => 'open',
         'created_by' => (int) $user->user_id,
-        'created_at' => new DateTime(),
-        'updated_at' => new DateTime(),
     ]);
 
-    $ticketId = (string) $result->getInsertedId();
+    $ticketId = (int) $insert['id'];
 
     audit_log((int) $user->user_id, 'maintenance.created', [
         'entity_type' => 'maintenance',
-        'entity_id' => (string) $ticketId,
+        'entity_id' => $ticketId,
         'meta' => ['category' => $category, 'priority' => $priority],
     ]);
 
-    security_json_response(201, ["message" => "Maintenance request created.", "id" => (int) $result->getInsertedId()]);
+    security_json_response(201, ["message" => "Maintenance request created.", "id" => $ticketId]);
 }
 
 security_json_response(405, ["message" => "Method not allowed."]);

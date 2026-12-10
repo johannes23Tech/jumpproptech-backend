@@ -76,7 +76,7 @@ if ($method === 'POST') {
     $hashedPassword = security_hash_password($password);
 
     $userDoc = [
-        'legacy_id' => null,
+
         'full_name' => $fullName,
         'email' => $email,
         'password_hash' => $hashedPassword,
@@ -88,16 +88,14 @@ if ($method === 'POST') {
         'token_version' => 0,
         'mfa_enabled' => 0,
         'permissions' => [],
-        'created_at' => new DateTime(),
-        'updated_at' => new DateTime(),
     ];
 
-    $result = $usersCol->insertOne($userDoc);
-    $userId = (string) $result->getInsertedId();
+    $insert = db_insert('users', $userDoc);
+    $userId = (int) $insert['id'];
 
     audit_log((int) $user->user_id, 'staff.created', [
         'entity_type' => 'user',
-        'entity_id' => (string) $userId,
+        'entity_id' => $userId,
         'meta' => ['role' => $staffRole, 'email' => $email],
     ]);
 
@@ -112,7 +110,7 @@ if ($method === 'PATCH') {
         security_json_response(400, ["message" => "Invalid request body."]);
     }
 
-    $staffId = strToObjectId($data->id ?? '');
+    $staffId = to_legacy_id($data->id ?? null);
     if (!$staffId) {
         security_json_response(400, ["message" => "A valid staff id is required."]);
     }
@@ -159,13 +157,13 @@ if ($method === 'PATCH') {
     $updateSet['updated_at'] = new DateTime();
 
     $usersCol->updateOne(
-        ['_id' => $staffId],
+        ['legacy_id' => $staffId],
         ['$set' => $updateSet]
     );
 
     audit_log((int) $user->user_id, 'staff.updated', [
         'entity_type' => 'user',
-        'entity_id' => (string) $staffId,
+        'entity_id' => $staffId,
     ]);
 
     security_json_response(200, ["message" => "Staff account updated."]);

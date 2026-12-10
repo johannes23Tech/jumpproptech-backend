@@ -38,17 +38,17 @@ if ($method === 'POST') {
 
     // Support delete action
     if (isset($data->action) && $data->action === 'delete') {
-        $id = strToObjectId($data->id ?? '');
+        $id = to_legacy_id($data->id ?? null);
         if (!$id) {
             security_json_response(400, ["message" => "A valid supplier id is required."]);
         }
 
         $suppliersCol = getCollection('suppliers');
-        $suppliersCol->deleteOne(['_id' => $id]);
+        $suppliersCol->deleteOne(['legacy_id' => $id]);
 
         audit_log((int) $user->user_id, 'supplier.deleted', [
             'entity_type' => 'supplier',
-            'entity_id' => (string) $id,
+            'entity_id' => $id,
         ]);
         json_out(["message" => "Supplier deleted."]);
         exit();
@@ -68,24 +68,20 @@ if ($method === 'POST') {
         security_json_response(400, ["message" => "A valid email is required."]);
     }
 
-    $suppliersCol = getCollection('suppliers');
-    $suppliersCol->insertOne([
-        'legacy_id' => null,
+    $insert = db_insert('suppliers', [
         'name' => $name,
         'trade' => $trade !== '' ? $trade : null,
         'contact_name' => $contactName !== '' ? $contactName : null,
         'phone' => $phone !== '' ? $phone : null,
         'email' => $email !== '' ? $email : null,
         'is_active' => (int) $isActive,
-        'created_at' => new DateTime(),
-        'updated_at' => new DateTime(),
     ]);
 
-    $supplierId = (string) $suppliersCol->getInsertedId();
+    $supplierId = (int) $insert['id'];
 
     audit_log((int) $user->user_id, 'supplier.created', [
         'entity_type' => 'supplier',
-        'entity_id' => (string) $supplierId,
+        'entity_id' => $supplierId,
     ]);
 
     json_out(["message" => "Supplier created."]);
