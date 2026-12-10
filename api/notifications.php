@@ -17,6 +17,7 @@ require_once __DIR__ . '/../middleware/check_role.php';
 
 $user = authenticate();
 $actor = (array) $user;
+$isStaff = permission_is_staff($actor);
 $method = $_SERVER['REQUEST_METHOD'];
 
 if (!permission_is_staff($actor) && !isset($user->user_id)) {
@@ -94,9 +95,10 @@ function sendWhatsApp(string $phone, string $message): bool
 // GET: list notifications
 // ---------------------------------------------------------------------------
 if ($method === 'GET') {
-    $permission = isset($user->user_id) ? 'notifications.view' : null;
-    if ($permission) {
-        permission_require($actor, $permission);
+    // Staff need the module permission; a tenant may always read their own
+    // notifications (the query below is scoped to their user id).
+    if ($isStaff) {
+        permission_require($actor, 'notifications.view');
     }
 
     $userId = isset($user->user_id) ? (int) $user->user_id : null;
@@ -144,7 +146,9 @@ if ($method === 'POST') {
         : 'create';
 
     if ($action === 'mark_read') {
-        permission_require($actor, 'notifications.view');
+        if ($isStaff) {
+            permission_require($actor, 'notifications.view');
+        }
 
         $notificationId = to_legacy_id($data->id ?? null);
         if ($notificationId === null) {
@@ -162,7 +166,9 @@ if ($method === 'POST') {
     }
 
     if ($action === 'mark_all_read') {
-        permission_require($actor, 'notifications.view');
+        if ($isStaff) {
+            permission_require($actor, 'notifications.view');
+        }
 
         $userId = isset($user->user_id) ? (int) $user->user_id : null;
 

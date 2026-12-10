@@ -11,6 +11,34 @@ $method = $_SERVER['REQUEST_METHOD'];
 $isStaff = permission_is_staff($actor);
 $isTenant = ($user->role === 'tenant');
 
+/**
+ * The staff user a tenant's messages are addressed to: the tenant's owner when
+ * set, otherwise the first active administrator (then any staff account).
+ */
+function messages_counterpart_id(array $tenant): int
+{
+    $ownerId = isset($tenant['owner_id']) ? (int) $tenant['owner_id'] : 0;
+    if ($ownerId > 0) {
+        return $ownerId;
+    }
+
+    $usersCol = getCollection('users');
+    foreach (['administrator', 'property_manager'] as $staffRole) {
+        $staff = $usersCol->findOne(
+            ['staff_role' => $staffRole, 'is_active' => 1],
+            ['sort' => ['legacy_id' => 1]]
+        );
+        if ($staff) {
+            return (int) ($staff['legacy_id'] ?? 0);
+        }
+    }
+    $staff = $usersCol->findOne(
+        ['role' => ['$ne' => 'tenant'], 'is_active' => 1],
+        ['sort' => ['legacy_id' => 1]]
+    );
+    return $staff ? (int) ($staff['legacy_id'] ?? 0) : 0;
+}
+
 if (!$isStaff && !$isTenant) {
     security_json_response(403, ["message" => "Unauthorized access."]);
 }
@@ -52,7 +80,7 @@ if ($method === 'GET') {
         if ($t) {
             $t = docToArray($t);
             $tenantId = (int) ($t['legacy_id'] ?? 0);
-            $otherUserId = isset($t['owner_id']) ? (int) $t['owner_id'] : 0;
+            $otherUserId = messages_counterpart_id($t);
             $chatTitle = "JUMP Support";
         }
     } else {
@@ -119,8 +147,7 @@ if ($method === 'POST') {
         if (!$t || (int) $t['legacy_id'] !== $dataTenantId) {
             security_json_response(403, ["message" => "Unauthorized."]);
         }
-        $receiverId = isset($t['owner_id']) ? (int) $t['owner_id'] : $dataReceiverId;
-        if ($dataReceiverId !== $receiverId) {
+        if ($dataReceiverId !== messages_counterpart_id(docToArray($t))) {
             security_json_response(403, ["message" => "Unauthorized."]);
         }
     } else {
