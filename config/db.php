@@ -111,6 +111,10 @@ function db_create_indexes(): array
             [['start_date' => 1], [], 'leases_start_date'],
             [['end_date' => 1], [], 'leases_end_date'],
         ],
+        'lease_signatures' => [
+            [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'lease_signatures_legacy_id'],
+            [['lease_id' => 1, 'party' => 1], ['unique' => true, 'name' => 'lease_signatures_lease_party_unique'], 'lease_signatures_lease_party_unique'],
+        ],
         'lease_contract_templates' => [
             [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'lease_contract_templates_legacy_id'],
             [['template_type' => 1, 'approval_status' => 1], [], 'lease_contract_templates_type_approval'],

@@ -44,6 +44,27 @@ function lease_signatures(int $leaseId): array
     return array_map('docToArray', iterator_to_array($cursor));
 }
 
+/**
+ * Hash the current lease document and terms so a tenant cannot sign a stale
+ * version after reviewing it in the portal.
+ *
+ * @param array<string,mixed> $lease
+ */
+function lease_acceptance_hash(array $lease): string
+{
+    $terms = [
+        'id' => (int) ($lease['legacy_id'] ?? 0),
+        'version' => (int) ($lease['version'] ?? 1),
+        'document_url' => (string) ($lease['document_url'] ?? ''),
+        'start_date' => (string) normalize_bson($lease['start_date'] ?? ''),
+        'end_date' => (string) normalize_bson($lease['end_date'] ?? ''),
+        'monthly_rent' => number_format((float) ($lease['monthly_rent'] ?? 0), 2, '.', ''),
+        'deposit_required' => number_format((float) ($lease['deposit_required'] ?? 0), 2, '.', ''),
+    ];
+
+    return hash('sha256', json_encode($terms, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+}
+
 function lease_next_version(int $tenantId): int
 {
     $leasesCol = getCollection('leases');

@@ -431,6 +431,7 @@ function run_structural(Reporter $reporter): void
             'onboarding_tokens' => ['onboarding_tokens_token_hash_unique', 'onboarding_tokens_unit_state'],
             'tenant_applications' => ['tenant_applications_email_unit_status'],
             'application_documents' => ['application_documents_application_created'],
+            'lease_signatures' => ['lease_signatures_lease_party_unique'],
             'lease_contract_templates' => ['lease_contract_templates_type_approval'],
             'lease_contracts' => ['lease_contracts_tenant_id', 'lease_contracts_unit_id'],
             'inspections' => ['inspections_tenant_created', 'inspections_unit_id'],

@@ -1794,21 +1794,24 @@ function run_functional(Reporter $reporter, int $port): void
         $unitId = 0;
         $applicationId = 0;
         $tenantId = 0;
+        $leaseId = 0;
+        $managerToken = $tokens['landlord.a'];
 
         try {
-            $property = qa_auth_request('POST', $port, '/api/properties.php', $tokens['superadmin'], [
+            $property = qa_auth_request('POST', $port, '/api/properties.php', $managerToken, [
                 'json' => ['name' => 'QA Phase1 ' . $suffix, 'address' => '1 QA Phase1', 'property_type' => 'House'],
             ]);
             Assert::status(201, $property);
             $propertyId = (int) ($property['json']['id'] ?? 0);
+            Assert::same(2, (int) qa_value('SELECT landlord_id FROM properties WHERE id = ?', [$propertyId]));
 
-            $building = qa_auth_request('POST', $port, '/api/buildings.php', $tokens['superadmin'], [
+            $building = qa_auth_request('POST', $port, '/api/buildings.php', $managerToken, [
                 'json' => ['property_id' => $propertyId, 'name' => 'Block ' . $suffix],
             ]);
             Assert::status(201, $building);
             $buildingId = (int) ($building['json']['id'] ?? 0);
 
-            $unit = qa_auth_request('POST', $port, '/api/units.php', $tokens['superadmin'], [
+            $unit = qa_auth_request('POST', $port, '/api/units.php', $managerToken, [
                 'json' => [
                     'property_id' => $propertyId,
                     'building_id' => $buildingId,
@@ -1828,7 +1831,7 @@ function run_functional(Reporter $reporter, int $port): void
             ]);
             Assert::status(403, $denied);
 
-            $qr = qa_auth_request('POST', $port, '/api/qr_tokens.php', $tokens['superadmin'], [
+            $qr = qa_auth_request('POST', $port, '/api/qr_tokens.php', $managerToken, [
                 'json' => ['unit_id' => $unitId, 'expires_in_days' => 7],
             ]);
             Assert::status(201, $qr);
@@ -1863,19 +1866,19 @@ function run_functional(Reporter $reporter, int $port): void
             $reuse = qa_http('GET', $port, '/api/public/onboarding.php?token=' . $rawToken);
             Assert::status(404, $reuse, 'QR token was reusable after an application');
 
-            $list = qa_auth_request('GET', $port, '/api/applications.php', $tokens['superadmin']);
+            $list = qa_auth_request('GET', $port, '/api/applications.php', $managerToken);
             Assert::status(200, $list);
             Assert::same(1, count((array) ($list['json'][0]['documents'] ?? [])));
 
             $financeList = qa_auth_request('GET', $port, '/api/applications.php', $tokens['finance']);
             Assert::status(403, $financeList);
 
-            $review = qa_auth_request('POST', $port, '/api/applications.php', $tokens['superadmin'], [
+            $review = qa_auth_request('POST', $port, '/api/applications.php', $managerToken, [
                 'json' => ['id' => $applicationId, 'action' => 'review'],
             ]);
             Assert::status(200, $review);
 
-            $approve = qa_auth_request('POST', $port, '/api/applications.php', $tokens['superadmin'], [
+            $approve = qa_auth_request('POST', $port, '/api/applications.php', $managerToken, [
                 'json' => [
                     'id' => $applicationId,
                     'action' => 'approve',
@@ -1907,6 +1910,194 @@ function run_functional(Reporter $reporter, int $port): void
                 'headers' => ['Authorization' => 'Bearer ' . $tenantToken],
             ]);
             Assert::status(403, $tenantApplications);
+
+            $leaseId = (int) qa_value('SELECT id FROM leases WHERE tenant_id = ?', [$tenantId]);
+            Assert::ok($leaseId > 0, 'application approval did not create a draft lease');
+
+            $prematureSign = qa_http('POST', $port, '/api/tenant_lease.php', [
+                'headers' => ['Authorization' => 'Bearer ' . $tenantToken],
+                'json' => [
+                    'action' => 'sign',
+                    'lease_id' => $leaseId,
+                    'accept_terms' => true,
+                    'acceptance_hash' => $tenantData['json']['lease']['acceptance_hash'] ?? '',
+                    'signer_name' => 'QA Phase1 Applicant',
+                ],
+            ]);
+            Assert::status(409, $prematureSign, 'tenant signed before management attached a document');
+
+            // This QA placeholder is not legal contract text; it verifies the
+            // document/version review and electronic acknowledgement workflow.
+            $document = qa_auth_request('POST', $port, '/api/leases.php', $managerToken, [
+                'json' => [
+                    'action' => 'update',
+                    'id' => $leaseId,
+                    'document_url' => 'https://res.cloudinary.com/demo/image/upload/sample.jpg',
+                ],
+            ]);
+            Assert::status(200, $document);
+
+            $tenantData = qa_http('GET', $port, '/api/tenant_data.php', [
+                'headers' => ['Authorization' => 'Bearer ' . $tenantToken],
+            ]);
+            Assert::status(200, $tenantData);
+            $acceptanceHash = (string) ($tenantData['json']['lease']['acceptance_hash'] ?? '');
+            Assert::ok($acceptanceHash !== '', 'tenant lease response did not include its acceptance hash');
+
+            $staffSign = qa_http('POST', $port, '/api/tenant_lease.php', [
+                'headers' => ['Authorization' => 'Bearer ' . $managerToken],
+                'json' => [
+                    'action' => 'sign',
+                    'lease_id' => $leaseId,
+                    'accept_terms' => true,
+                    'acceptance_hash' => $acceptanceHash,
+                    'signer_name' => 'QA Phase1 Applicant',
+                ],
+            ]);
+            Assert::status(403, $staffSign, 'staff account used the tenant-only signature route');
+
+            $noConsent = qa_http('POST', $port, '/api/tenant_lease.php', [
+                'headers' => ['Authorization' => 'Bearer ' . $tenantToken],
+                'json' => [
+                    'action' => 'sign',
+                    'lease_id' => $leaseId,
+                    'accept_terms' => false,
+                    'acceptance_hash' => $acceptanceHash,
+                    'signer_name' => 'QA Phase1 Applicant',
+                ],
+            ]);
+            Assert::status(400, $noConsent, 'tenant signature was accepted without explicit consent');
+
+            $wrongSigner = qa_http('POST', $port, '/api/tenant_lease.php', [
+                'headers' => ['Authorization' => 'Bearer ' . $tenantToken],
+                'json' => [
+                    'action' => 'sign',
+                    'lease_id' => $leaseId,
+                    'accept_terms' => true,
+                    'acceptance_hash' => $acceptanceHash,
+                    'signer_name' => 'Different Person',
+                ],
+            ]);
+            Assert::status(400, $wrongSigner, 'tenant signature accepted a name unrelated to the tenant profile');
+
+            $changeTerms = qa_auth_request('POST', $port, '/api/leases.php', $managerToken, [
+                'json' => ['action' => 'update', 'id' => $leaseId, 'monthly_rent' => 4300],
+            ]);
+            Assert::status(200, $changeTerms);
+            $staleSign = qa_http('POST', $port, '/api/tenant_lease.php', [
+                'headers' => ['Authorization' => 'Bearer ' . $tenantToken],
+                'json' => [
+                    'action' => 'sign',
+                    'lease_id' => $leaseId,
+                    'accept_terms' => true,
+                    'acceptance_hash' => $acceptanceHash,
+                    'signer_name' => 'QA Phase1 Applicant',
+                ],
+            ]);
+            Assert::status(409, $staleSign, 'tenant signature accepted a stale lease version');
+            $restoreTerms = qa_auth_request('POST', $port, '/api/leases.php', $managerToken, [
+                'json' => ['action' => 'update', 'id' => $leaseId, 'monthly_rent' => 4200],
+            ]);
+            Assert::status(200, $restoreTerms);
+
+            $tenantData = qa_http('GET', $port, '/api/tenant_data.php', [
+                'headers' => ['Authorization' => 'Bearer ' . $tenantToken],
+            ]);
+            Assert::status(200, $tenantData);
+            $acceptanceHash = (string) ($tenantData['json']['lease']['acceptance_hash'] ?? '');
+            $tenantSign = qa_http('POST', $port, '/api/tenant_lease.php', [
+                'headers' => ['Authorization' => 'Bearer ' . $tenantToken],
+                'json' => [
+                    'action' => 'sign',
+                    'lease_id' => $leaseId,
+                    'accept_terms' => true,
+                    'acceptance_hash' => $acceptanceHash,
+                    'signer_name' => 'QA Phase1 Applicant',
+                ],
+            ]);
+            Assert::status(201, $tenantSign);
+            Assert::same('electronic', qa_value('SELECT method FROM lease_signatures WHERE lease_id = ? AND party = ?', [$leaseId, 'tenant']));
+            Assert::same('https://res.cloudinary.com/demo/image/upload/sample.jpg', qa_value('SELECT document_url FROM lease_signatures WHERE lease_id = ? AND party = ?', [$leaseId, 'tenant']));
+
+            $duplicateSign = qa_http('POST', $port, '/api/tenant_lease.php', [
+                'headers' => ['Authorization' => 'Bearer ' . $tenantToken],
+                'json' => [
+                    'action' => 'sign',
+                    'lease_id' => $leaseId,
+                    'accept_terms' => true,
+                    'acceptance_hash' => $acceptanceHash,
+                    'signer_name' => 'QA Phase1 Applicant',
+                ],
+            ]);
+            Assert::status(409, $duplicateSign, 'tenant signature was replayable');
+
+            $overwriteTenantSign = qa_auth_request('POST', $port, '/api/leases.php', $managerToken, [
+                'json' => [
+                    'action' => 'sign',
+                    'id' => $leaseId,
+                    'party' => 'tenant',
+                    'signer_name' => 'Manager attempting overwrite',
+                    'method' => 'in_person',
+                ],
+            ]);
+            Assert::status(409, $overwriteTenantSign, 'management overwrote the tenant acknowledgement');
+
+            $editSignedLease = qa_auth_request('POST', $port, '/api/leases.php', $managerToken, [
+                'json' => ['action' => 'update', 'id' => $leaseId, 'title' => 'Changed after tenant signature'],
+            ]);
+            Assert::status(409, $editSignedLease, 'management changed a lease after tenant signature');
+
+            $landlordSign = qa_auth_request('POST', $port, '/api/leases.php', $managerToken, [
+                'json' => [
+                    'action' => 'sign',
+                    'id' => $leaseId,
+                    'party' => 'landlord',
+                    'signer_name' => 'QA Landlord A',
+                    'method' => 'electronic',
+                ],
+            ]);
+            Assert::status(200, $landlordSign);
+            Assert::same(2, (int) qa_value('SELECT COUNT(*) FROM lease_signatures WHERE lease_id = ?', [$leaseId]));
+
+            $activate = qa_auth_request('POST', $port, '/api/leases.php', $managerToken, [
+                'json' => ['action' => 'activate', 'id' => $leaseId],
+            ]);
+            Assert::status(200, $activate);
+            $moveIn = qa_auth_request('POST', $port, '/api/tenancies.php', $managerToken, [
+                'json' => ['id' => $tenantId, 'action' => 'move_in', 'move_in_date' => date('Y-m-d')],
+            ]);
+            Assert::status(200, $moveIn);
+            Assert::same('active', qa_value('SELECT status FROM leases WHERE id = ?', [$leaseId]));
+            Assert::same('active', qa_value('SELECT status FROM tenants WHERE id = ?', [$tenantId]));
+            Assert::same('Occupied', qa_value('SELECT status FROM units WHERE id = ?', [$unitId]));
+            Assert::same(date('Y-m-d'), qa_value('SELECT move_in_date FROM tenants WHERE id = ?', [$tenantId]));
+
+            $tenantAfterMoveIn = qa_http('GET', $port, '/api/tenant_data.php', [
+                'headers' => ['Authorization' => 'Bearer ' . $tenantToken],
+            ]);
+            Assert::status(200, $tenantAfterMoveIn);
+            Assert::same('active', $tenantAfterMoveIn['json']['lease']['status'] ?? null);
+            $tenantSignature = null;
+            foreach ((array) ($tenantAfterMoveIn['json']['lease']['signatures'] ?? []) as $signature) {
+                if (($signature['party'] ?? null) === 'tenant') {
+                    $tenantSignature = $signature;
+                    break;
+                }
+            }
+            Assert::ok(is_array($tenantSignature), 'tenant signature is missing from the tenant lease payload');
+            Assert::same(1, (int) ($tenantSignature['lease_version'] ?? 0));
+
+            $foreignSign = qa_http('POST', $port, '/api/tenant_lease.php', [
+                'headers' => ['Authorization' => 'Bearer ' . $tokens['tenant.a']],
+                'json' => [
+                    'action' => 'sign',
+                    'lease_id' => $leaseId,
+                    'accept_terms' => true,
+                    'acceptance_hash' => $acceptanceHash,
+                    'signer_name' => 'QA Tenant A',
+                ],
+            ]);
+            Assert::status(404, $foreignSign, 'another tenant could sign this lease');
         } finally {
             if ($applicationId > 0) {
                 qa_exec('DELETE FROM application_documents WHERE application_id = ?', [$applicationId]);
@@ -1919,9 +2110,12 @@ function run_functional(Reporter $reporter, int $port): void
                     $tenantId = (int) qa_value('SELECT id FROM tenants WHERE email = ?', [$applicantEmail]);
                 }
                 if ($tenantId > 0) {
+                    qa_exec('DELETE FROM lease_signatures WHERE lease_id IN (SELECT id FROM leases WHERE tenant_id = ?)', [$tenantId]);
                     qa_exec('DELETE FROM leases WHERE tenant_id = ?', [$tenantId]);
+                    qa_exec('DELETE FROM rent_records WHERE tenant_id = ?', [$tenantId]);
                 }
                 qa_exec('DELETE FROM tenants WHERE unit_id = ?', [$unitId]);
+                qa_exec('DELETE FROM qr_tokens WHERE unit_id = ?', [$unitId]);
                 qa_exec('DELETE FROM onboarding_tokens WHERE unit_id = ?', [$unitId]);
                 qa_exec('DELETE FROM units WHERE id = ?', [$unitId]);
             }

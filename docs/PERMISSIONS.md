@@ -93,6 +93,7 @@ New staff accounts are created through `POST /api/staff.php` with an explicit `s
 | --- | --- | --- | --- |
 | `GET/POST /api/tenancies.php` | `tenants.view` | `tenants.manage` | Move-in, notice, renewal and termination; ending vacates the unit |
 | `GET/POST /api/leases.php` | `leases.view` | `leases.manage` | Versioned lease records; management-supplied documents only |
+| `POST /api/tenant_lease.php` | tenant account | tenant account | Explicitly acknowledge only the tenant's own current document and lease version; signatures cannot be replayed or overwritten |
 | `GET/POST /api/deposits.php` | `deposits.view` | `deposits.manage` | Append-only ledger; deductions/refunds cannot exceed the held balance |
 | `GET/POST/PATCH /api/inspections.php` | `leases.view` | `leases.manage` | Move-in/out and routine inspections with Cloudinary photos |
 | `GET /api/generate_lease.php` | `leases.view` | — | Retired (410): the platform no longer generates lease clauses |

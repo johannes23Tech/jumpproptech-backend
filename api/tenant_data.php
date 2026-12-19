@@ -128,6 +128,7 @@ if ($method === 'GET') {
             'status' => $lease['status'] ?? null,
             'title' => $lease['title'] ?? null,
             'document_url' => $lease['document_url'] ?? null,
+            'acceptance_hash' => lease_acceptance_hash($lease),
             'start_date' => normalize_bson($lease['start_date'] ?? null),
             'end_date' => normalize_bson($lease['end_date'] ?? null),
             'monthly_rent' => $lease['monthly_rent'] ?? null,
@@ -139,6 +140,8 @@ if ($method === 'GET') {
                     'signer_name' => $signature['signer_name'] ?? null,
                     'method' => $signature['method'] ?? null,
                     'signed_at' => normalize_bson($signature['signed_at'] ?? null),
+                    'lease_version' => isset($signature['lease_version']) ? (int) $signature['lease_version'] : null,
+                    'document_url' => $signature['document_url'] ?? null,
                 ],
                 lease_signatures((int) ($lease['legacy_id'] ?? 0))
             ),

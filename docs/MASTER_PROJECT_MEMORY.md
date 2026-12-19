@@ -306,7 +306,7 @@ Support:
 
 Lease templates and legal wording must be supplied/approved by management and reviewed by a qualified South African legal professional. Do not invent contract clauses.
 
-**Current implementation note:** Phase 2 implements the versioned `leases`, `lease_signatures`, `deposit_transactions`, `inspections` and `inspection_photos` tables plus the tenancy lifecycle fields. Ad-hoc PDF generation is retired; management must supply the approved lease document. A formal e-signature provider is still not integrated.
+**Current implementation note:** Phase 2 implements the versioned `leases`, `lease_signatures`, `deposit_transactions`, `inspections` and `inspection_photos` tables plus the tenancy lifecycle fields. Ad-hoc PDF generation is retired; management must supply the approved lease document. Tenants can explicitly acknowledge their own current lease version in the portal, with the document and key terms bound to the recorded signature; a formal e-signature provider is still not integrated.
 
 ---
 
@@ -666,7 +666,7 @@ These are not permission to invent values. Ask the owner or authorised business 
 - `migrations/2026-11-18_phase2_leases_deposits.sql` adds tenancy status/move-in/move-out/termination fields to `tenants`, the versioned `leases` table, `lease_signatures`, the append-only `deposit_transactions` ledger, `inspections` and `inspection_photos`.
 - A legacy `leases` table without a `version` column is renamed to `leases_legacy` once, preserving any historical rows. The new API never reads the legacy table.
 - `api/tenants.php` and application approval now create lease version 1 as a draft so management can attach the approved document and record signatures.
-- `api/leases.php` manages versions: edit a draft, record tenant/landlord signatures, activate (which supersedes the previous active version and applies the term dates, rent and deposit), or delete an unsigned draft. Activation requires an uploaded document or at least one recorded signature.
+- `api/leases.php` manages versions: edit an unsigned draft, record the landlord signature, activate (which supersedes the previous active version and applies the term dates, rent and deposit), or delete an unsigned draft. Tenants explicitly acknowledge their own uploaded document through `api/tenant_lease.php`; the acknowledgement is version-bound and cannot be replayed or overwritten. Activation requires an uploaded document or at least one recorded signature.
 - `api/deposits.php` records received, deduction, refund and adjustment movements. Deductions and refunds cannot exceed the held balance. Every movement is audited.
 - `api/inspections.php` records move-in, move-out and routine inspections with Cloudinary photos.
 - `api/tenancies.php` drives the lifecycle: move-in, notice, cancel notice, renewal (creates the next draft lease version) and termination (marks the active lease terminated and the unit vacant).

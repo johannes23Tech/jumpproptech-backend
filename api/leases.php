@@ -212,6 +212,9 @@ if ($method === 'POST') {
         if (!in_array($lease['status'], ['draft', 'pending_signature'], true)) {
             security_json_response(409, ['message' => 'Only a draft or unsigned lease can be edited. Create a new version instead.']);
         }
+        if ($signaturesCol->countDocuments(['lease_id' => $leaseId]) > 0) {
+            security_json_response(409, ['message' => 'A signed lease cannot be changed. Create a new version instead.']);
+        }
 
         $set = [];
 
@@ -298,6 +301,11 @@ if ($method === 'POST') {
             $signedAt = date('Y-m-d H:i:s');
         } elseif (strtotime($signedAt) === false) {
             security_json_response(400, ['message' => 'Invalid signature date.']);
+        }
+
+        // A party's signature is immutable; corrections require a new version.
+        if ($signaturesCol->findOne(['lease_id' => $leaseId, 'party' => $party])) {
+            security_json_response(409, ['message' => 'This party has already signed this lease version.']);
         }
 
         // One signature per party per lease: upsert on (lease_id, party).
