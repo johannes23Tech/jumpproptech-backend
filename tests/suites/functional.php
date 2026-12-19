@@ -328,6 +328,10 @@ function run_functional(Reporter $reporter, int $port): void
         $ids = qa_functional_ids($unitBody['units'] ?? $unitBody);
         Assert::ok(in_array(1, $ids, true), 'staff cannot see property 1');
         Assert::ok(in_array(2, $ids, true), 'staff cannot see the rest of the company portfolio');
+        $propertyA = array_values(array_filter($unitBody, static function (array $property): bool {
+            return (int) ($property['id'] ?? $property['legacy_id'] ?? 0) === 1;
+        }))[0] ?? [];
+        Assert::same(2, (int) ($propertyA['unit_count'] ?? 0), 'property unit counts must remain accurate');
 
         $other = qa_functional_request($port, 'GET', '/api/properties.php', 'landlord.b');
         Assert::status(200, $other);
@@ -418,6 +422,47 @@ function run_functional(Reporter $reporter, int $port): void
 
         $tenant = qa_functional_request($port, 'GET', '/api/units.php', 'tenant.a');
         Assert::status(403, $tenant);
+    });
+
+    $reporter->test('Five QA units have separate properties, working QR tokens and pending templates', function () use ($port, $tokens): void {
+        $fixtureUnitIds = [4, 5, 6, 7, 8];
+        $fixtures = qa_find('units', ['legacy_id' => ['$in' => $fixtureUnitIds]]);
+        Assert::same(5, count($fixtures));
+        Assert::same(5, count(array_unique(array_map(
+            static fn (array $unit): int => (int) $unit['property_id'],
+            $fixtures
+        ))), 'each additional unit must belong to a different property');
+
+        foreach ($fixtures as $unit) {
+            Assert::same('Vacant', $unit['status'] ?? null);
+            Assert::same(1, qa_count('qr_tokens', ['unit_id' => (int) $unit['legacy_id']]));
+            Assert::same(1, qa_count('onboarding_tokens', ['unit_id' => (int) $unit['legacy_id']]));
+        }
+
+        $unitList = qa_auth_request('GET', $port, '/api/units.php?page=1&limit=100', $tokens['superadmin']);
+        Assert::status(200, $unitList);
+        $listedIds = qa_functional_ids(qa_functional_json($unitList)['units'] ?? []);
+        foreach ($fixtureUnitIds as $unitId) {
+            Assert::ok(in_array($unitId, $listedIds, true), 'a seeded unit is missing from the paginated API response');
+        }
+
+        $rawToken = hash('sha256', 'jumpproptech-qa-unit-4');
+        $lookup = qa_http('GET', $port, '/api/public/onboarding.php?token=' . $rawToken);
+        Assert::status(200, $lookup);
+        Assert::same('C1', qa_functional_json($lookup)['unit_number'] ?? null);
+
+        $qrList = qa_auth_request('GET', $port, '/api/qr_tokens.php?unit_id=4', $tokens['superadmin']);
+        Assert::status(200, $qrList);
+        Assert::same(1, count((array) qa_functional_json($qrList)));
+
+        $templates = qa_auth_request('GET', $port, '/api/contract_templates.php', $tokens['superadmin']);
+        Assert::status(200, $templates);
+        $templateRows = (array) qa_functional_json($templates);
+        Assert::same(2, count($templateRows));
+        foreach ($templateRows as $template) {
+            Assert::same('pending', $template['approval_status'] ?? null);
+            Assert::contains('QA fixture placeholder only', (string) ($template['content'] ?? ''));
+        }
     });
 
     $reporter->test('Agents can act on assigned properties and see the data they manage', function () use ($port): void {
@@ -761,6 +806,22 @@ function run_functional(Reporter $reporter, int $port): void
         Assert::status(200, $questions);
         Assert::ok(count(qa_functional_json($questions)['faqs'] ?? []) >= 5, 'FAQ suggestions were not returned');
 
+        $chatFaq = qa_functional_request($port, 'POST', '/api/flux_ai.php', 'tenant.a', [
+            'json' => ['action' => 'chat', 'message' => 'How do I pay my rent?'],
+        ]);
+        Assert::status(200, $chatFaq);
+        $chatFaqBody = qa_functional_json($chatFaq);
+        Assert::same('rent', $chatFaqBody['assistant_message']['meta']['faq_id'] ?? null);
+        Assert::same(false, $chatFaqBody['configured'] ?? null);
+
+        $chatUnanswered = qa_functional_request($port, 'POST', '/api/flux_ai.php', 'tenant.a', [
+            'json' => ['action' => 'chat', 'message' => 'What is the approved process for an unusual municipal levy dispute?'],
+        ]);
+        Assert::status(200, $chatUnanswered);
+        $chatUnansweredBody = qa_functional_json($chatUnanswered);
+        Assert::same(false, $chatUnansweredBody['configured'] ?? null);
+        Assert::same('queued', $chatUnansweredBody['assistant_message']['meta']['assistance']['status'] ?? null);
+
         $answer = qa_functional_request($port, 'POST', '/api/faq_bot.php', 'tenant.a', [
             'json' => ['question' => 'How do I pay my rent?'],
         ]);
@@ -784,6 +845,14 @@ function run_functional(Reporter $reporter, int $port): void
                 return (int) ($request['id'] ?? 0);
             }, $requests), true),
             'staff could not retrieve the queued FAQ request'
+        );
+        $chatRequestId = (int) ($chatUnansweredBody['assistant_message']['meta']['assistance']['request_id'] ?? 0);
+        Assert::ok($chatRequestId > 0, 'unanswered chatbot message was not queued');
+        Assert::ok(
+            in_array($chatRequestId, array_map(static function (array $request): int {
+                return (int) ($request['id'] ?? 0);
+            }, $requests), true),
+            'staff could not retrieve the queued chatbot request'
         );
 
         $tenantQueue = qa_functional_request($port, 'GET', '/api/faq_bot.php?view=assistance_queue', 'tenant.a');
@@ -848,6 +917,11 @@ function run_functional(Reporter $reporter, int $port): void
         Assert::ok(isset($body['tickets'], $body['staff']), 'landlord payload is missing tickets/staff');
         $ticketIds = qa_functional_ids($body['tickets']);
         Assert::ok(in_array(1, $ticketIds, true), 'seeded ticket is not visible to staff');
+        $seededTicket = array_values(array_filter($body['tickets'], static function (array $ticket): bool {
+            return (int) ($ticket['id'] ?? 0) === 1;
+        }))[0] ?? [];
+        Assert::same('A1', $seededTicket['unit_number'] ?? null, 'maintenance UI needs a flattened unit number');
+        Assert::same('Prop A', $seededTicket['property_name'] ?? null, 'maintenance UI needs a flattened property name');
         $staffIds = qa_functional_ids($body['staff']);
         Assert::ok(in_array(7, $staffIds, true), 'internal maintenance technician is not assignable');
 
@@ -858,6 +932,19 @@ function run_functional(Reporter $reporter, int $port): void
         foreach ($tenantBody['tickets'] as $ticket) {
             Assert::same(5, (int) $ticket['tenant_id'], 'tenant can see another tenant ticket');
         }
+    });
+
+    $reporter->test('Staff cannot create maintenance tickets with mismatched tenant and unit relationships', function () use ($port): void {
+        $response = qa_functional_request($port, 'POST', '/api/maintenance.php', 'landlord.a', [
+            'json' => [
+                'unit_id' => 1,
+                'tenant_id' => 6,
+                'category' => 'Plumbing',
+                'description' => 'QA mismatch check',
+            ],
+        ]);
+        Assert::status(400, $response);
+        Assert::same(0, (int) qa_value("SELECT COUNT(*) FROM maintenance WHERE description = 'QA mismatch check'"));
     });
 
     $reporter->test('Internal technician assignment is permission-gated', function () use ($port): void {
@@ -959,6 +1046,21 @@ function run_functional(Reporter $reporter, int $port): void
             'json' => ['action' => 'assign_technician', 'ticket_id' => 1, 'technician_id' => 7],
         ]);
         Assert::status(403, $response, 'technicians must not be able to assign work orders');
+
+        qa_exec("UPDATE maintenance SET technician_id = 7 WHERE id = 1");
+        qa_exec("UPDATE maintenance SET technician_id = 15 WHERE id = 2");
+        qa_exec("UPDATE maintenance SET technician_id = NULL WHERE id = 3");
+        $queue = qa_functional_request($port, 'GET', '/api/maintenance.php', 'maintenance');
+        Assert::status(200, $queue);
+        $visibleIds = qa_functional_ids(qa_functional_json($queue)['tickets'] ?? []);
+        Assert::ok(in_array(1, $visibleIds, true), 'technician cannot see their assigned ticket');
+        Assert::ok(!in_array(2, $visibleIds, true), 'technician can see a ticket assigned to another technician');
+        Assert::ok(!in_array(3, $visibleIds, true), 'technician can see an unassigned ticket');
+
+        $resolveForeign = qa_functional_request($port, 'POST', '/api/maintenance.php', 'maintenance', [
+            'json' => ['action' => 'resolve', 'ticket_id' => 2, 'completion_notes' => 'Not my assignment'],
+        ]);
+        Assert::status(403, $resolveForeign);
     });
 
     // -----------------------------------------------------------------------
@@ -1691,6 +1793,7 @@ function run_functional(Reporter $reporter, int $port): void
         $buildingId = 0;
         $unitId = 0;
         $applicationId = 0;
+        $tenantId = 0;
 
         try {
             $property = qa_auth_request('POST', $port, '/api/properties.php', $tokens['superadmin'], [
@@ -1783,7 +1886,8 @@ function run_functional(Reporter $reporter, int $port): void
                 ],
             ]);
             Assert::status(200, $approve);
-            Assert::ok(!empty($approve['json']['tenant_id']), 'approval did not create a tenant');
+            $tenantId = (int) (qa_functional_json($approve)['tenant_id'] ?? 0);
+            Assert::ok($tenantId > 0, 'approval did not create a tenant');
 
             Assert::same('Occupied', qa_value('SELECT status FROM units WHERE id = ?', [$unitId]));
             Assert::same('approved', qa_value('SELECT status FROM tenant_applications WHERE id = ?', [$applicationId]));
@@ -1811,6 +1915,12 @@ function run_functional(Reporter $reporter, int $port): void
             if ($unitId > 0) {
                 qa_exec('DELETE FROM tenant_applications WHERE unit_id = ?', [$unitId]);
                 qa_exec('DELETE FROM rent_records WHERE unit_id = ?', [$unitId]);
+                if ($tenantId < 1) {
+                    $tenantId = (int) qa_value('SELECT id FROM tenants WHERE email = ?', [$applicantEmail]);
+                }
+                if ($tenantId > 0) {
+                    qa_exec('DELETE FROM leases WHERE tenant_id = ?', [$tenantId]);
+                }
                 qa_exec('DELETE FROM tenants WHERE unit_id = ?', [$unitId]);
                 qa_exec('DELETE FROM onboarding_tokens WHERE unit_id = ?', [$unitId]);
                 qa_exec('DELETE FROM units WHERE id = ?', [$unitId]);
@@ -1883,6 +1993,19 @@ function run_functional(Reporter $reporter, int $port): void
 
             $tenancies = qa_auth_request('GET', $port, '/api/tenancies.php', $tokens['superadmin']);
             Assert::status(200, $tenancies);
+            $tenancyRows = qa_functional_json($tenancies);
+            $tenantTenancy = null;
+            foreach ($tenancyRows as $tenancyRow) {
+                if ((int) ($tenancyRow['id'] ?? 0) === $tenantId) {
+                    $tenantTenancy = $tenancyRow;
+                    break;
+                }
+            }
+            Assert::ok(is_array($tenantTenancy), 'tenancy GET must return the tenant-centric row expected by the UI');
+            Assert::same($unitId, (int) ($tenantTenancy['unit_id'] ?? 0));
+            Assert::same($leaseId, (int) ($tenantTenancy['current_lease']['id'] ?? 0));
+            Assert::same(1, (int) ($tenantTenancy['current_lease']['version'] ?? 0));
+            Assert::true(isset($tenantTenancy['deposit_summary']), 'tenancy row is missing its deposit summary');
 
             // Finance can read leases but cannot manage them.
             $financeList = qa_auth_request('GET', $port, '/api/leases.php', $tokens['finance']);
@@ -1928,6 +2051,10 @@ function run_functional(Reporter $reporter, int $port): void
                 'json' => ['tenant_id' => $tenantId, 'type' => 'received', 'amount' => 5000, 'method' => 'eft', 'reference' => 'QA-EFT'],
             ]);
             Assert::status(201, $received);
+            $depositLedger = qa_auth_request('GET', $port, '/api/deposits.php?tenant_id=' . $tenantId, $tokens['finance']);
+            Assert::status(200, $depositLedger);
+            Assert::same(1, count((array) (qa_functional_json($depositLedger)['transactions'] ?? [])));
+            Assert::same(5000.0, (float) (qa_functional_json($depositLedger)['summary']['balance'] ?? 0));
             Assert::same(5000.0, (float) (qa_functional_json($received)['summary']['balance'] ?? 0));
             $deduction = qa_auth_request('POST', $port, '/api/deposits.php', $tokens['finance'], [
                 'json' => ['tenant_id' => $tenantId, 'type' => 'deduction', 'amount' => 400, 'notes' => 'QA cleaning'],
@@ -1948,6 +2075,7 @@ function run_functional(Reporter $reporter, int $port): void
             $inspection = qa_auth_request('POST', $port, '/api/inspections.php', $tokens['superadmin'], [
                 'json' => [
                     'tenant_id' => $tenantId,
+                    'unit_id' => $unitId,
                     'type' => 'move_in',
                     'inspected_at' => date('Y-m-d'),
                     'notes' => 'QA inspection',
@@ -1971,7 +2099,13 @@ function run_functional(Reporter $reporter, int $port): void
             Assert::status(200, $moveIn);
 
             $notice = qa_auth_request('POST', $port, '/api/tenancies.php', $tokens['superadmin'], [
-                'json' => ['id' => $tenantId, 'action' => 'notice', 'reason' => 'QA notice'],
+                'json' => [
+                    'id' => $tenantId,
+                    'action' => 'notice',
+                    'notice_date' => date('Y-m-d'),
+                    'move_out_date' => date('Y-m-d', strtotime('+30 days')),
+                    'reason' => 'QA notice',
+                ],
             ]);
             Assert::status(200, $notice);
             Assert::same('notice', qa_value('SELECT status FROM tenants WHERE id = ?', [$tenantId]));

@@ -45,6 +45,11 @@ foreach ([
     'MAIL_FROM' => 'qa@example.test',
     'MAIL_FROM_NAME' => 'Jump PropTech QA',
     'SMS_PROVIDER' => 'dryrun',
+    'FLUX_AI_PROVIDER' => 'none',
+    'FLUX_AI_API_KEY' => '',
+    'FLUX_AI_MODEL' => '',
+    'FLUX_AI_BASE_URL' => '',
+    'FLUX_AI_API_VERSION' => '',
     'TRUSTED_PROXIES' => '127.0.0.1,::1,10.0.0.0/8',
 ] as $key => $value) {
     putenv($key . '=' . $value);

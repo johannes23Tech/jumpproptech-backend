@@ -43,6 +43,8 @@ if ($method === 'GET') {
             exit();
         }
         $filter['tenant_id'] = (int) ($tenant['legacy_id'] ?? 0);
+    } elseif (permission_role_for_user($actor) === 'maintenance_technician') {
+        $filter['technician_id'] = (int) $user->user_id;
     }
 
     $tickets = [];
@@ -50,10 +52,18 @@ if ($method === 'GET') {
         $m = docToArray($m);
         $tenantDoc = $tenantsCol->findOne(['legacy_id' => (int) ($m['tenant_id'] ?? 0)]);
         $unitDoc = $unitsCol->findOne(['legacy_id' => (int) ($m['unit_id'] ?? 0)]);
+        $technicianDoc = !empty($m['technician_id'])
+            ? $usersCol->findOne(['legacy_id' => (int) $m['technician_id']])
+            : null;
         $propDoc = null;
         if ($unitDoc) {
             $propDoc = $propertiesCol->findOne(['legacy_id' => (int) ($unitDoc['property_id'] ?? 0)]);
         }
+        $m['id'] = (int) ($m['legacy_id'] ?? 0);
+        $m['tenant_name'] = $tenantDoc ? (docToArray($tenantDoc)['full_name'] ?? docToArray($tenantDoc)['name'] ?? '') : '';
+        $m['unit_number'] = $unitDoc ? (string) (docToArray($unitDoc)['unit_number'] ?? '') : '';
+        $m['property_name'] = $propDoc ? (string) (docToArray($propDoc)['name'] ?? '') : '';
+        $m['technician_name'] = $technicianDoc ? (string) (docToArray($technicianDoc)['full_name'] ?? '') : null;
         $m['tenant'] = $tenantDoc ? docToArray($tenantDoc) : null;
         $m['unit'] = $unitDoc ? docToArray($unitDoc) : null;
         $m['property'] = $propDoc ? docToArray($propDoc) : null;
@@ -106,6 +116,12 @@ if ($method === 'POST') {
         }
 
         $ticket = docToArray($ticket);
+        if (
+            permission_role_for_user($actor) === 'maintenance_technician'
+            && (int) ($ticket['technician_id'] ?? 0) !== (int) $user->user_id
+        ) {
+            security_json_response(403, ["message" => "You can only resolve tickets assigned to you."]);
+        }
         if ((int) ($ticket['technician_id'] ?? 0) < 1) {
             security_json_response(409, ["message" => "A technician must be assigned before resolution."]);
         }
@@ -140,7 +156,17 @@ if ($method === 'POST') {
     if ($unitId < 1 || $category === '' || $description === '') {
         security_json_response(400, ["message" => "Unit, category and description are required."]);
     }
+    $unitDoc = $unitsCol->findOne(['legacy_id' => $unitId]);
+    if (!$unitDoc) {
+        security_json_response(404, ["message" => "Unit not found."]);
+    }
     $tenantId = $isTenant ? (int) ($tenant['legacy_id'] ?? 0) : to_legacy_id($data->tenant_id ?? null);
+    if ($tenantId > 0) {
+        $tenantDoc = $tenantsCol->findOne(['legacy_id' => $tenantId]);
+        if (!$tenantDoc || (int) ($tenantDoc['unit_id'] ?? 0) !== $unitId) {
+            security_json_response(400, ["message" => "The tenant is not linked to the selected unit."]);
+        }
+    }
     $insert = db_insert('maintenance', [
         'tenant_id' => $tenantId,
         'unit_id' => $unitId,

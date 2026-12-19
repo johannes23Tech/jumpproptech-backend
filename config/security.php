@@ -247,33 +247,49 @@ function security_rate_limit_hit(string $bucket, string $identifier, int $maxAtt
         $col = getCollection('rate_limits');
         $key = security_rate_key($identifier);
         $now = new DateTime();
-        $windowStart = (clone $now)->modify('-' . $windowSeconds . ' seconds');
-        $lockUntil = (clone $now)->modify('+' . $lockSeconds . ' seconds');
-
-        // Per-identifier
-        $col->updateOne(
-            ['bucket' => $bucket, 'identifier' => $key],
-            [
-                '$inc' => ['attempts' => 1],
-                '$set' => ['window_start' => $windowStart, 'locked_until' => null],
+        $windowStart = (clone $now)->modify('-' . max(1, $windowSeconds) . ' seconds');
+        $lockUntil = (clone $now)->modify('+' . max(0, $lockSeconds) . ' seconds');
+        $windowStartBson = new MongoDB\BSON\UTCDateTime($windowStart);
+        $nowBson = new MongoDB\BSON\UTCDateTime($now);
+        $lockUntilBson = new MongoDB\BSON\UTCDateTime($lockUntil);
+        $windowExpired = [
+            '$lte' => [
+                ['$ifNull' => ['$window_start', new MongoDB\BSON\UTCDateTime(new DateTime('@0'))]],
+                $windowStartBson,
             ],
-            ['upsert' => true]
-        );
+        ];
+        $attempts = [
+            '$cond' => [
+                $windowExpired,
+                1,
+                ['$add' => [['$ifNull' => ['$attempts', 0]], 1]],
+            ],
+        ];
+        $maxAttempts = max(1, $maxAttempts);
 
-        $doc = $col->findOne(['bucket' => $bucket, 'identifier' => $key]);
+        $doc = $col->findOneAndUpdate(
+            ['bucket' => $bucket, 'identifier' => $key],
+            [[
+                '$set' => [
+                    'attempts' => $attempts,
+                    'window_start' => ['$cond' => [$windowExpired, $nowBson, '$window_start']],
+                    'locked_until' => [
+                        '$cond' => [
+                            ['$gte' => [$attempts, $maxAttempts]],
+                            $lockUntilBson,
+                            null,
+                        ],
+                    ],
+                ],
+            ]],
+            [
+                'upsert' => true,
+                'returnDocument' => \MongoDB\Operation\FindOneAndUpdate::RETURN_DOCUMENT_AFTER,
+            ]
+        );
         $attempts = (int) ($doc['attempts'] ?? 0);
 
-        if ($attempts >= $maxAttempts) {
-            $col->updateOne(
-                ['bucket' => $bucket, 'identifier' => $key],
-                ['$set' => ['locked_until' => $lockUntil]]
-            );
-        }
-
-        return max(
-            $attempts >= $maxAttempts ? $lockSeconds : 0,
-            0
-        );
+        return $attempts >= $maxAttempts ? max(0, $lockSeconds) : 0;
     } catch (Throwable $e) {
         error_log('Rate limit update failed: ' . $e->getMessage());
         return 0;

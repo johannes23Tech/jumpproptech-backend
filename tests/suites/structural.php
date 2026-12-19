@@ -344,7 +344,7 @@ function run_structural(Reporter $reporter): void
         foreach (qa_mongo_db()->listCollections() as $collection) {
             $names[] = $collection->getName();
         }
-        foreach (['users', 'properties', 'units', 'tenants', 'rent_records', 'expenses', 'maintenance', 'messages', 'contractors', 'leases', 'password_resets', 'rate_limits', 'revoked_tokens', 'audit_logs', 'companies', 'buildings', 'onboarding_tokens', 'tenant_applications', 'application_documents', 'lease_signatures', 'deposit_transactions', 'inspections', 'inspection_photos', 'rent_payments', 'receipts', 'user_sessions', 'counters', 'notifications', 'payments'] as $name) {
+        foreach (['users', 'properties', 'units', 'tenants', 'rent_records', 'expenses', 'maintenance', 'messages', 'contractors', 'leases', 'password_resets', 'rate_limits', 'revoked_tokens', 'audit_logs', 'companies', 'buildings', 'qr_tokens', 'onboarding_tokens', 'tenant_applications', 'application_documents', 'lease_signatures', 'deposit_transactions', 'inspections', 'inspection_photos', 'lease_contract_templates', 'lease_contracts', 'rent_payments', 'receipts', 'user_sessions', 'counters', 'notifications', 'payments'] as $name) {
             Assert::ok(in_array($name, $names, true), "missing collection: {$name}");
         }
     });
@@ -422,6 +422,29 @@ function run_structural(Reporter $reporter): void
             }
         }
         Assert::true($receiptIndexFound, 'receipt_number unique index missing');
+    });
+
+    $reporter->test('QR, application, contract and inspection relationship indexes are present', function (): void {
+        $db = qa_mongo_db();
+        $required = [
+            'qr_tokens' => ['qr_tokens_token_hash_unique', 'qr_tokens_unit_created'],
+            'onboarding_tokens' => ['onboarding_tokens_token_hash_unique', 'onboarding_tokens_unit_state'],
+            'tenant_applications' => ['tenant_applications_email_unit_status'],
+            'application_documents' => ['application_documents_application_created'],
+            'lease_contract_templates' => ['lease_contract_templates_type_approval'],
+            'lease_contracts' => ['lease_contracts_tenant_id', 'lease_contracts_unit_id'],
+            'inspections' => ['inspections_tenant_created', 'inspections_unit_id'],
+            'inspection_photos' => ['inspection_photos_inspection'],
+        ];
+        foreach ($required as $collectionName => $expectedNames) {
+            $actualNames = [];
+            foreach ($db->selectCollection($collectionName)->listIndexes() as $index) {
+                $actualNames[] = $index->getName();
+            }
+            foreach ($expectedNames as $expectedName) {
+                Assert::ok(in_array($expectedName, $actualNames, true), "{$collectionName} index missing: {$expectedName}");
+            }
+        }
     });
 
     $reporter->test('Audit writes are insert-only by application pattern', function (): void {

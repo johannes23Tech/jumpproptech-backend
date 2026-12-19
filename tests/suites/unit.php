@@ -163,6 +163,22 @@ function run_unit(Reporter $reporter): void
 
         security_rate_limit_clear($bucket, $identifier);
         Assert::same(0, security_rate_limit_retry($bucket, $identifier));
+
+        $expiredBucket = $bucket . '_expired';
+        qa_insert('rate_limits', [
+            'bucket' => $expiredBucket,
+            'identifier' => hash('sha256', $identifier),
+            'attempts' => 3,
+            'window_start' => new DateTime('-2 minutes'),
+            'locked_until' => new DateTime('-1 minute'),
+        ]);
+        Assert::same(0, security_rate_limit_hit($expiredBucket, $identifier, 3, 60, 30));
+        Assert::same(1, (int) qa_find_one('rate_limits', [
+            'bucket' => $expiredBucket,
+            'identifier' => hash('sha256', $identifier),
+        ])['attempts'], 'expired rate-limit windows must reset the attempt count');
+        Assert::same(0, security_rate_limit_retry($expiredBucket, $identifier));
+        qa_delete('rate_limits', ['bucket' => $expiredBucket]);
     });
 
     $reporter->test('revoked-token denylist honours expiry and unknown tokens', function (): void {

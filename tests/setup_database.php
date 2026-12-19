@@ -159,6 +159,66 @@ try {
         ],
     ]);
 
+    $extraProperties = [];
+    $extraUnits = [];
+    $qrTokenDocs = [];
+    $onboardingTokenDocs = [];
+    $unitLabels = ['C1', 'D1', 'E1', 'F1', 'G1'];
+    foreach ($unitLabels as $index => $unitLabel) {
+        $propertyId = 3 + $index;
+        $unitId = 4 + $index;
+        $extraProperties[] = [
+            'legacy_id' => $propertyId,
+            'landlord_id' => $index % 2 === 0 ? 2 : 3,
+            'agent_id' => null,
+            'company_id' => null,
+            'name' => 'QA QR Property ' . $unitLabel,
+            'address' => ($propertyId) . ' QA Street',
+            'city' => 'Johannesburg',
+            'province' => 'Gauteng',
+            'suburb' => 'Central',
+            'postal_code' => '2000',
+            'description' => 'Disposable QA property fixture.',
+            'property_type' => 'House',
+            'archived_at' => null,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ];
+        $extraUnits[] = [
+            'legacy_id' => $unitId,
+            'property_id' => $propertyId,
+            'building_id' => null,
+            'unit_number' => $unitLabel,
+            'size_dimensions' => '45sqm',
+            'is_furnished' => false,
+            'included_items' => 'QA fixture',
+            'prepaid_meter_number' => null,
+            'monthly_rent' => 4500.0 + ($index * 500),
+            'status' => 'Vacant',
+            'archived_at' => null,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ];
+
+        $token = hash('sha256', 'jumpproptech-qa-unit-' . $unitId);
+        $tokenHash = hash('sha256', $token);
+        $tokenId = $index + 1;
+        $expiresAt = new MongoDB\BSON\UTCDateTime($today->modify('+30 days'));
+        $url = QA_FRONTEND . '/apply/' . $token;
+        $tokenFields = [
+            'unit_id' => $unitId,
+            'token_hash' => $tokenHash,
+            'expires_at' => $expiresAt,
+            'revoked_at' => null,
+            'used_at' => null,
+            'route' => null,
+            'url' => $url,
+            'created_at' => new MongoDB\BSON\UTCDateTime($now),
+        ];
+        $qrTokenDocs[] = ['legacy_id' => $tokenId] + $tokenFields + ['created_by' => 1];
+        $onboardingTokenDocs[] = ['legacy_id' => $tokenId] + $tokenFields;
+    }
+    $db->selectCollection('properties')->insertMany($extraProperties);
     $db->selectCollection('units')->insertMany([
         [
             'legacy_id' => 1,
@@ -202,6 +262,33 @@ try {
             'monthly_rent' => 7000.0,
             'status' => 'Occupied',
             'archived_at' => null,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ],
+    ]);
+    $db->selectCollection('units')->insertMany($extraUnits);
+    $db->selectCollection('qr_tokens')->insertMany($qrTokenDocs);
+    $db->selectCollection('onboarding_tokens')->insertMany($onboardingTokenDocs);
+    $db->selectCollection('lease_contract_templates')->insertMany([
+        [
+            'legacy_id' => 1,
+            'name' => 'QA placeholder — new lease',
+            'template_type' => 'new_lease',
+            'content' => 'QA fixture placeholder only. Replace with management-supplied, legally approved text before use.',
+            'approval_status' => 'pending',
+            'is_default' => false,
+            'created_by' => 1,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ],
+        [
+            'legacy_id' => 2,
+            'name' => 'QA placeholder — renewal',
+            'template_type' => 'renewal',
+            'content' => 'QA fixture placeholder only. Replace with management-supplied, legally approved text before use.',
+            'approval_status' => 'pending',
+            'is_default' => false,
+            'created_by' => 1,
             'created_at' => $now,
             'updated_at' => $now,
         ],
@@ -444,9 +531,10 @@ try {
     foreach ([
         'companies', 'messages', 'notifications', 'payments', 'rent_payments',
         'deposit_transactions', 'lease_signatures', 'inspections', 'inspection_photos',
-        'buildings', 'onboarding_tokens', 'tenant_applications',
+        'buildings', 'qr_tokens', 'onboarding_tokens', 'tenant_applications',
         'application_documents', 'budgets', 'password_resets', 'rate_limits',
-        'revoked_tokens', 'audit_logs', 'user_sessions',
+        'revoked_tokens', 'audit_logs', 'user_sessions', 'lease_contract_templates',
+        'lease_contracts',
     ] as $collectionName) {
         $db->createCollection($collectionName);
     }

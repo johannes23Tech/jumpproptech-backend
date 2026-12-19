@@ -86,12 +86,49 @@ function db_create_indexes(): array
             [['archived_at' => 1], [], 'units_archived_at'],
             [['building_id' => 1], [], 'units_building_id'],
         ],
+        'qr_tokens' => [
+            [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'qr_tokens_legacy_id'],
+            [['token_hash' => 1], ['unique' => true], 'qr_tokens_token_hash_unique'],
+            [['unit_id' => 1, 'created_at' => -1], [], 'qr_tokens_unit_created'],
+        ],
+        'onboarding_tokens' => [
+            [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'onboarding_tokens_legacy_id'],
+            [['token_hash' => 1], ['unique' => true], 'onboarding_tokens_token_hash_unique'],
+            [['unit_id' => 1, 'used_at' => 1, 'expires_at' => 1], [], 'onboarding_tokens_unit_state'],
+        ],
+        'tenant_applications' => [
+            [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'tenant_applications_legacy_id'],
+            [['email' => 1, 'unit_id' => 1, 'status' => 1], [], 'tenant_applications_email_unit_status'],
+        ],
+        'application_documents' => [
+            [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'application_documents_legacy_id'],
+            [['application_id' => 1, 'created_at' => 1], [], 'application_documents_application_created'],
+        ],
         'leases' => [
             [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'leases_legacy_id'],
             [['tenant_id' => 1], [], 'leases_tenant_id'],
             [['status' => 1], [], 'leases_status'],
             [['start_date' => 1], [], 'leases_start_date'],
             [['end_date' => 1], [], 'leases_end_date'],
+        ],
+        'lease_contract_templates' => [
+            [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'lease_contract_templates_legacy_id'],
+            [['template_type' => 1, 'approval_status' => 1], [], 'lease_contract_templates_type_approval'],
+        ],
+        'lease_contracts' => [
+            [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'lease_contracts_legacy_id'],
+            [['tenant_id' => 1], [], 'lease_contracts_tenant_id'],
+            [['unit_id' => 1], [], 'lease_contracts_unit_id'],
+            [['status' => 1], [], 'lease_contracts_status'],
+        ],
+        'inspections' => [
+            [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'inspections_legacy_id'],
+            [['tenant_id' => 1, 'created_at' => -1], [], 'inspections_tenant_created'],
+            [['unit_id' => 1], [], 'inspections_unit_id'],
+        ],
+        'inspection_photos' => [
+            [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'inspection_photos_legacy_id'],
+            [['inspection_id' => 1, 'legacy_id' => 1], [], 'inspection_photos_inspection'],
         ],
         'rent_records' => [
             [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'rent_records_legacy_id'],

@@ -33,17 +33,17 @@ if ($method === 'GET') {
 
     $cursor = $propertiesCol->find($filter, ['sort' => ['created_at' => -1]]);
     $properties = [];
+    $unitCounts = [];
+    foreach ($unitsCol->aggregate([
+        ['$match' => ['archived_at' => null]],
+        ['$group' => ['_id' => '$property_id', 'count' => ['$sum' => 1]]],
+    ]) as $count) {
+        $unitCounts[(int) ($count['_id'] ?? 0)] = (int) ($count['count'] ?? 0);
+    }
 
     foreach ($cursor as $prop) {
         $prop = docToArray($prop);
-
-        // Count active units for this property
-        $unitCount = $unitsCol->countDocuments([
-            'property_id' => $prop['legacy_id'],
-            'archived_at' => null,
-        ]);
-
-        $prop['unit_count'] = (int) $unitCount;
+        $prop['unit_count'] = $unitCounts[(int) ($prop['legacy_id'] ?? 0)] ?? 0;
         $properties[] = $prop;
     }
 

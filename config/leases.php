@@ -47,11 +47,11 @@ function lease_signatures(int $leaseId): array
 function lease_next_version(int $tenantId): int
 {
     $leasesCol = getCollection('leases');
-    $cursor = $leasesCol->find(
+    $leases = $leasesCol->find(
         ['tenant_id' => $tenantId],
         ['sort' => ['version' => -1], 'limit' => 1]
-    );
-    $doc = $cursor->current();
+    )->toArray();
+    $doc = $leases[0] ?? null;
     if (!$doc) {
         return 1;
     }
@@ -138,9 +138,9 @@ function deposit_summary(int $tenantId): array
             'refunds' => ['$sum' => ['$cond' => [['$eq' => ['$type', 'refund']], '$amount', 0]]],
             'adjustments' => ['$sum' => ['$cond' => [['$eq' => ['$type', 'adjustment']], '$amount', 0]]],
         ]],
-    ]);
+    ])->toArray();
 
-    $statsDoc = $stats->current() ?: [];
+    $statsDoc = $stats[0] ?? [];
     $received = (float) ($statsDoc['received'] ?? 0);
     $deductions = (float) ($statsDoc['deductions'] ?? 0);
     $refunds = (float) ($statsDoc['refunds'] ?? 0);
