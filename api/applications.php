@@ -82,13 +82,13 @@ if ($method === 'POST') {
         security_json_response(400, ["message" => "Invalid application action."]);
     }
 
-    $applicationId = strToObjectId($data->id ?? '');
+    $applicationId = to_legacy_id($data->id ?? null);
     if (!$applicationId) {
         security_json_response(400, ["message" => "A valid application id is required."]);
     }
 
     $applicationsCol = getCollection('tenant_applications');
-    $application = $applicationsCol->findOne(['_id' => $applicationId]);
+    $application = $applicationsCol->findOne(['legacy_id' => $applicationId]);
     if (!$application) {
         security_json_response(404, ["message" => "Application not found."]);
     }
@@ -140,13 +140,13 @@ if ($method === 'POST') {
     }
 
     $applicationsCol->updateOne(
-        ['_id' => $applicationId],
+        ['legacy_id' => $applicationId],
         ['$set' => $updateSet]
     );
 
     audit_log((int) $user->user_id, 'application.' . $action, [
         'entity_type' => 'tenant_application',
-        'entity_id' => (string) $applicationId,
+        'entity_id' => $applicationId,
         'meta' => ['action' => $action],
     ]);
 

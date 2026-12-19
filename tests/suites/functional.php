@@ -1928,6 +1928,7 @@ function run_functional(Reporter $reporter, int $port): void
                 'json' => ['tenant_id' => $tenantId, 'type' => 'received', 'amount' => 5000, 'method' => 'eft', 'reference' => 'QA-EFT'],
             ]);
             Assert::status(201, $received);
+            Assert::same(5000.0, (float) (qa_functional_json($received)['summary']['balance'] ?? 0));
             $deduction = qa_auth_request('POST', $port, '/api/deposits.php', $tokens['finance'], [
                 'json' => ['tenant_id' => $tenantId, 'type' => 'deduction', 'amount' => 400, 'notes' => 'QA cleaning'],
             ]);
