@@ -39,8 +39,8 @@ if ($method === 'GET') {
 
         // Get property name
         $propertyName = '';
-        if (isset($unitDoc['property_id']) && $unitDoc['property_id'] instanceof \MongoDB\BSON\ObjectId) {
-            $prop = $propertiesCollection->findOne(['_id' => $unitDoc['property_id']]);
+        if (isset($unitDoc['property_id'])) {
+            $prop = $propertiesCollection->findOne(['legacy_id' => (int) $unitDoc['property_id']]);
             if ($prop) {
                 $propertyName = $prop['name'] ?? '';
             }
@@ -48,9 +48,9 @@ if ($method === 'GET') {
 
         // Count active QR tokens
         $activeQrTokens = 0;
-        if (isset($unitDoc['_id'])) {
+        if (isset($unitDoc['legacy_id'])) {
             $activeQrTokens = $tokensCollection->countDocuments([
-                'unit_id' => $unitDoc['_id'],
+                'unit_id' => (int) $unitDoc['legacy_id'],
                 'revoked_at' => null,
                 'used_at' => null,
                 'expires_at' => ['$gt' => new DateTime()]
@@ -61,16 +61,6 @@ if ($method === 'GET') {
         $unit['active_qr_tokens'] = $activeQrTokens;
 
         // Convert ObjectId fields to strings
-        if (isset($unitDoc['_id'])) {
-            $unit['_id'] = (string) $unitDoc['_id'];
-        }
-        if (isset($unitDoc['property_id']) && $unitDoc['property_id'] instanceof \MongoDB\BSON\ObjectId) {
-            $unit['property_id'] = (string) $unitDoc['property_id'];
-        }
-        if (isset($unitDoc['building_id']) && $unitDoc['building_id'] instanceof \MongoDB\BSON\ObjectId) {
-            $unit['building_id'] = (string) $unitDoc['building_id'];
-        }
-
         $units[] = $unit;
     }
 
@@ -96,8 +86,8 @@ if ($method === 'POST') {
         security_json_response(400, ["message" => "Incomplete data."]);
     }
 
-    $propertyId = strToObjectId($data->property_id ?? '');
-    $buildingId = strToObjectId($data->building_id ?? '');
+    $propertyId = to_legacy_id($data->property_id ?? null);
+    $buildingId = to_legacy_id($data->building_id ?? null);
     $unitNumber = security_clean_text($data->unit_number ?? '', 50);
     $sizeDimensions = security_clean_text($data->size_dimensions ?? '', 50);
     $includedItems = security_clean_text($data->included_items ?? '', 2000);
@@ -114,21 +104,21 @@ if ($method === 'POST') {
 
     // Verify property exists
     $propertiesCollection = getCollection('properties');
-    $property = $propertiesCollection->findOne(['_id' => $propertyId, 'archived_at' => null]);
+    $property = $propertiesCollection->findOne(['legacy_id' => $propertyId, 'archived_at' => null]);
     if (!$property) {
         security_json_response(404, ["message" => "Property not found."]);
     }
 
     // Verify building belongs to same property
     if ($buildingId) {
-        $buildingCheck = $propertiesCollection->findOne(['_id' => $buildingId, 'property_id' => $propertyId]);
+        $buildingCheck = getCollection('buildings')->findOne(['legacy_id' => $buildingId, 'property_id' => $propertyId]);
         if (!$buildingCheck) {
             security_json_response(404, ["message" => "Building not found for this property."]);
         }
     }
 
     $unitsCollection = getCollection('units');
-    $result = $unitsCollection->insertOne([
+    $insert = db_insert('units', [
         'property_id' => $propertyId,
         'building_id' => $buildingId,
         'unit_number' => $unitNumber,
@@ -143,7 +133,7 @@ if ($method === 'POST') {
         'updated_at' => new DateTime()
     ]);
 
-    $unitId = $result->getInsertedId();
+    $unitId = (int) $insert['id'];
 
     audit_log((int) $user->user_id, 'unit.created', [
         'entity_type' => 'unit',
@@ -164,13 +154,13 @@ if ($method === 'PATCH') {
         security_json_response(400, ["message" => "Invalid request body."]);
     }
 
-    $unitId = strToObjectId($data->id ?? '');
+    $unitId = to_legacy_id($data->id ?? null);
     if (!$unitId) {
         security_json_response(400, ["message" => "A valid unit id is required."]);
     }
 
     $unitsCollection = getCollection('units');
-    $unit = $unitsCollection->findOne(['_id' => $unitId]);
+    $unit = $unitsCollection->findOne(['legacy_id' => $unitId]);
     if (!$unit) {
         security_json_response(404, ["message" => "Unit not found."]);
     }
@@ -216,12 +206,11 @@ if ($method === 'PATCH') {
         $updateFields['prepaid_meter_number'] = $meter !== '' ? $meter : null;
     }
     if (isset($data->building_id)) {
-        $buildingId = strToObjectId($data->building_id);
+        $buildingId = to_legacy_id($data->building_id);
         if (!$buildingId) {
             $updateFields['building_id'] = null;
         } else {
-            $propertiesCollection = getCollection('properties');
-            $buildingCheck = $propertiesCollection->findOne(['_id' => $buildingId, 'property_id' => $unit['property_id']]);
+            $buildingCheck = getCollection('buildings')->findOne(['legacy_id' => $buildingId, 'property_id' => $unit['property_id']]);
             if (!$buildingCheck) {
                 security_json_response(404, ["message" => "Building not found for this property."]);
             }
@@ -238,7 +227,7 @@ if ($method === 'PATCH') {
 
     $updateFields['updated_at'] = new DateTime();
 
-    $unitsCollection->updateOne(['_id' => $unitId], ['$set' => $updateFields]);
+    $unitsCollection->updateOne(['legacy_id' => $unitId], ['$set' => $updateFields]);
 
     audit_log((int) $user->user_id, 'unit.updated', [
         'entity_type' => 'unit',

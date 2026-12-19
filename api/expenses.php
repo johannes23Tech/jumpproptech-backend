@@ -102,7 +102,7 @@ if ($method === 'POST') {
 
     // STAFF: Approve or reject a pending expense (one-manager approval).
     if (isset($data->action) && is_string($data->action) && in_array($data->action, ['approve', 'reject', 'reverse'], true)) {
-        $expenseId = to_legacy_id($data->expense_id ?? null);
+        $expenseId = to_legacy_id($data->expense_id ?? $data->id ?? null);
         if (!$expenseId) {
             security_json_response(400, ["message" => "A valid expense id is required."]);
         }
@@ -129,7 +129,7 @@ if ($method === 'POST') {
             }
 
             $expensesCol->updateOne(
-                ['_id' => $expenseId],
+                ['legacy_id' => $expenseId],
                 ['$set' => [
                     'reversed_by' => (int) $user->user_id,
                     'reversed_at' => new DateTime(),
@@ -170,7 +170,7 @@ if ($method === 'POST') {
         }
 
         $expensesCol->updateOne(
-            ['_id' => $expenseId],
+            ['legacy_id' => $expenseId],
             ['$set' => [
                 'approval_status' => $data->action === 'approve' ? 'approved' : 'rejected',
                 'approved_by' => (int) $user->user_id,
@@ -224,7 +224,7 @@ if ($method === 'POST') {
         security_json_response(404, ["message" => "Property not found."]);
     }
 
-    $ownerId = (int) ($prop['legacy_id'] ?? 0);
+    $ownerId = (int) ($property['landlord_id'] ?? 0);
     if ($ownerId < 1) {
         $ownerId = (int) $user->user_id;
     }

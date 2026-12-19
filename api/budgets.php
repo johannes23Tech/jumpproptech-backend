@@ -72,13 +72,13 @@ if ($method === 'POST') {
 
     // Support delete action
     if (isset($data->action) && $data->action === 'delete') {
-        $id = strToObjectId($data->id ?? '');
+        $id = to_legacy_id($data->id ?? null);
         if (!$id) {
             security_json_response(400, ["message" => "A valid budget id is required."]);
         }
 
         $budgetsCol = getCollection('budgets');
-        $budgetsCol->deleteOne(['_id' => $id]);
+        $budgetsCol->deleteOne(['legacy_id' => $id]);
 
         audit_log((int) $user->user_id, 'budget.deleted', [
             'entity_type' => 'budget',
@@ -88,7 +88,7 @@ if ($method === 'POST') {
         exit();
     }
 
-    $propertyId = strToObjectId($data->property_id ?? '');
+    $propertyId = to_legacy_id($data->property_id ?? null);
     $category = security_clean_text($data->category ?? '', 50);
     $amount = filter_var($data->amount ?? null, FILTER_VALIDATE_FLOAT);
     $periodStart = trim((string) ($data->period_start ?? ''));

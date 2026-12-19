@@ -19,11 +19,6 @@ if (!is_object($data)
     security_json_response(400, ["message" => "Both current and new passwords are required."]);
 }
 
-$policyError = security_validate_password($data->newPassword);
-if ($policyError !== null) {
-    security_json_response(400, ["message" => $policyError]);
-}
-
 $retryAfter = security_rate_limit_retry('change_password', (string) $userId);
 if ($retryAfter > 0) {
     security_json_response(429, ["message" => "Too many attempts. Please try again later."], ["Retry-After" => (string) $retryAfter]);
@@ -47,6 +42,11 @@ try {
             'meta' => ['reason' => 'incorrect_current_password'],
         ]);
         security_json_response(401, ["message" => "Incorrect current password."]);
+    }
+
+    $policyError = security_validate_password($data->newPassword);
+    if ($policyError !== null) {
+        security_json_response(400, ["message" => $policyError]);
     }
 
     // 3. Hash the new password and invalidate every other session.

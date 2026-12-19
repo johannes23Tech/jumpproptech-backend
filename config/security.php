@@ -20,30 +20,6 @@ function security_json_response(int $status, array $payload, array $headers = []
     header('X-Content-Type-Options: nosniff');
     header('Cache-Control: no-store');
 
-    // Inject request_id into meta if missing
-    if (!isset($payload['meta'])) {
-        $payload['meta'] = [];
-    }
-    if (!isset($payload['meta']['request_id'])) {
-        $payload['meta']['request_id'] = (string) ($_SERVER['HTTP_X_REQUEST_ID'] ?? bin2hex(random_bytes(16)));
-    }
-
-    // Standardize error response format without discarding the endpoint's
-    // specific error message.
-    if ($status >= 400) {
-        if (!isset($payload['success'])) {
-            $payload['success'] = false;
-        }
-        if (!isset($payload['message']) || $payload['message'] === '') {
-            $payload['message'] = 'An error occurred';
-        }
-    }
-
-    // Ensure success field is always present
-    if (!isset($payload['success'])) {
-        $payload['success'] = true;
-    }
-
     foreach ($headers as $name => $value) {
         header($name . ': ' . $value);
     }
@@ -465,24 +441,22 @@ function security_otp_rate_limit_retry(string $phone, string $ip): int
         ]);
         $ipAttempts = $ipDoc ? (int) ($ipDoc['attempts'] ?? 0) : 0;
 
-        // Check if phone is locked
-        $locked = false;
-        if ($phoneDoc && $phoneDoc['locked_until'] instanceof DateTime) {
-            $retryUntil = $phoneDoc['locked_until']->getTimestamp();
-            $nowTimestamp = $now->getTimestamp();
-            if ($nowTimestamp < $retryUntil) {
-                $locked = true;
+        $retry = 0;
+        foreach ([$phoneDoc, $ipDoc] as $doc) {
+            $lockedUntil = $doc ? ($doc['locked_until'] ?? null) : null;
+            if ($lockedUntil instanceof MongoDB\BSON\UTCDateTime) {
+                $retryUntil = $lockedUntil->toDateTime()->getTimestamp();
+            } elseif ($lockedUntil instanceof DateTimeInterface) {
+                $retryUntil = $lockedUntil->getTimestamp();
+            } else {
+                $retryUntil = 0;
             }
+            $retry = max($retry, max(0, $retryUntil - $now->getTimestamp()));
         }
-
-        return [
-            'phone_attempts' => $phoneAttempts,
-            'ip_attempts' => $ipAttempts,
-            'phone_locked' => $locked,
-        ];
+        return $retry;
     } catch (Throwable $e) {
         error_log('OTP rate limit read failed: ' . $e->getMessage());
-        return ['phone_attempts' => 0, 'ip_attempts' => 0, 'phone_locked' => false];
+        return 0;
     }
 }
 
@@ -550,7 +524,7 @@ function security_otp_rate_limit_hit(string $phone, string $ip): int
 
 // --- Secure file upload validation ---
 
-function security_validate_uploaded_file(?string $fileName, ?string $mimeType, ?int $maxSize = 10 * 1024 * 1024): array
+function security_validate_uploaded_file(?string $fileName, ?string $mimeType, ?int $maxSize = 10 * 1024 * 1024, ?int $fileSize = null): array
 {
     $result = [
         'valid' => false,

@@ -4,6 +4,7 @@ require_once __DIR__ . '/../config/security.php';
 require_once __DIR__ . '/../config/audit.php';
 require_once __DIR__ . '/../config/permissions.php';
 require_once __DIR__ . '/../config/leases.php';
+require_once __DIR__ . '/../config/rent.php';
 require_once __DIR__ . '/../middleware/check_role.php';
 
 $user = authenticate();
@@ -134,7 +135,7 @@ if ($method === 'POST') {
         security_json_response(400, ["message" => $policyError]);
     }
 
-    $unitId = strToObjectId($data->unit_id ?? '');
+    $unitId = to_legacy_id($data->unit_id ?? null);
     $leaseStart = trim((string) ($data->lease_start ?? ''));
     $leaseEnd = trim((string) ($data->lease_end ?? ''));
     $deposit = filter_var($data->deposit ?? 0, FILTER_VALIDATE_FLOAT);
@@ -154,15 +155,15 @@ if ($method === 'POST') {
     }
 
     // Verify unit exists
-    $unit = $unitsCol->findOne(['_id' => $unitId]);
+    $unit = $unitsCol->findOne(['legacy_id' => $unitId]);
     if (!$unit) {
         security_json_response(404, ["message" => "Unit not found."]);
     }
     $unit = docToArray($unit);
 
     // Get property info for owner_id
-    $prop = $propertiesCol->findOne(['_id' => $unit['property_id']]);
-    $ownerId = $prop ? ($prop['legacy_id'] ?? (int) $user->user_id) : (int) $user->user_id;
+    $prop = $propertiesCol->findOne(['legacy_id' => (int) ($unit['property_id'] ?? 0)]);
+    $ownerId = $prop ? (int) ($prop['landlord_id'] ?? 0) : (int) $user->user_id;
 
     if ($ownerId === null || (int) $ownerId < 1) {
         $ownerId = (int) $user->user_id;
@@ -171,9 +172,10 @@ if ($method === 'POST') {
     // Check if email already exists
     $existingUser = $usersCol->findOne(['email' => $email]);
     if ($existingUser) {
-        http_response_code(400);
-        json_out(["message" => "This email is already registered to a user. Please use a different email."]);
-        exit();
+        security_json_response(400, ["message" => "This account is already registered."]);
+    }
+    if ($tenantsCol->findOne(['email' => $email]) || $tenantsCol->findOne(['unit_id' => $unitId])) {
+        security_json_response(400, ["message" => "This tenant is already registered for the unit."]);
     }
 
     // Create a User Account for the Tenant
@@ -184,6 +186,7 @@ if ($method === 'POST') {
         'password_hash' => $hashedPassword,
         'phone' => $phone,
         'role' => 'tenant',
+        'subscription_status' => 'active',
         'staff_role' => null,
         'account_type' => 'tenant',
         'is_active' => 1,
@@ -193,12 +196,12 @@ if ($method === 'POST') {
         'created_at' => new DateTime(),
         'updated_at' => new DateTime(),
     ];
-    $userResult = $usersCol->insertOne($userDoc);
-    $newUserId = (string) $userResult->getInsertedId();
+    $userInsert = db_insert('users', $userDoc);
+    $newUserId = (int) $userInsert['id'];
 
     // Create the Tenant Record
     $tenantDoc = [
-        'legacy_id' => null, // will be set after insert
+        'owner_id' => $ownerId,
         'user_id' => $newUserId,
         'unit_id' => $unitId,
         'status' => 'active',
@@ -227,18 +230,12 @@ if ($method === 'POST') {
         'created_at' => new DateTime(),
         'updated_at' => new DateTime(),
     ];
-    $tenantResult = $tenantsCol->insertOne($tenantDoc);
-    $tenantId = (string) $tenantResult->getInsertedId();
-
-    // Update legacy_id
-    $tenantsCol->updateOne(
-        ['_id' => $tenantResult->getInsertedId()],
-        ['$set' => ['legacy_id' => (int) $tenantResult->getInsertedId()]]
-    );
+    $tenantInsert = db_insert('tenants', $tenantDoc);
+    $tenantId = (int) $tenantInsert['id'];
 
     // Create the first lease version as a draft
     $leaseId = lease_create_draft_mongo(
-        (int) $tenantId,
+        $tenantId,
         (int) $unitId,
         $leaseStart,
         $leaseEnd,
@@ -252,14 +249,13 @@ if ($method === 'POST') {
 
     // Update Unit status to Occupied
     $unitsCol->updateOne(
-        ['_id' => $unitId],
+        ['legacy_id' => $unitId],
         ['$set' => ['status' => 'Occupied', 'updated_at' => new DateTime()]]
     );
 
     // Create the first Pending rent obligation with its contractual due date.
     $rentDueDate = rent_due_date_for(date('Y-m-01'), (int) $rentDueDay);
     $rentDoc = [
-        'legacy_id' => null,
         'tenant_id' => (int) $tenantId,
         'unit_id' => $unitId,
         'lease_id' => $leaseId,
@@ -274,11 +270,7 @@ if ($method === 'POST') {
         'created_at' => new DateTime(),
         'updated_at' => new DateTime(),
     ];
-    $rentResult = $rentCol->insertOne($rentDoc);
-    $rentCol->updateOne(
-        ['_id' => $rentResult->getInsertedId()],
-        ['$set' => ['legacy_id' => (int) $rentResult->getInsertedId()]]
-    );
+    db_insert('rent_records', $rentDoc);
 
     audit_log((int) $user->user_id, 'tenant.created', [
         'entity_type' => 'tenant',
@@ -287,6 +279,7 @@ if ($method === 'POST') {
     ]);
 
     json_out(["message" => "Tenant and User Account created successfully."]);
+    exit();
 }
 
 security_json_response(405, ["message" => "Method not allowed."]);

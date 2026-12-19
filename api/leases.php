@@ -99,6 +99,13 @@ if ($method === 'GET') {
 
     // Count total for pagination metadata
     $total = $leasesCol->countDocuments($filter);
+    json_out([
+        'page' => $page,
+        'limit' => $limit,
+        'total' => $total,
+        'leases' => $leases,
+    ]);
+    exit();
 }
 
 if ($method === 'POST') {

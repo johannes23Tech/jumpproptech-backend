@@ -21,10 +21,12 @@ function tenant_profile_fetch(int $userId): ?array
 {
     $tenantsCol = getCollection('tenants');
 
-    $tenant = $tenantsCol->findOne(
-        ['user_id' => (string) $userId],
-        ['sort' => ['legacy_id' => 1]]
-    );
+    $tenant = $tenantsCol->findOne([
+        '$or' => [
+            ['user_id' => $userId],
+            ['user_id' => (string) $userId],
+        ],
+    ], ['sort' => ['legacy_id' => 1]]);
 
     if ($tenant === null) {
         $account = getCollection('users')->findOne(['legacy_id' => $userId]);
@@ -60,7 +62,7 @@ function tenant_profile_ensure(int $userId): ?array
 
     try {
         db_insert('tenants', [
-            'user_id' => (string) $userId,
+            'user_id' => $userId,
             'name' => security_clean_text($account['full_name'] ?? '', 100),
             'email' => (string) ($account['email'] ?? ''),
             'phone' => security_clean_text($account['phone'] ?? ($account['phone_number'] ?? ''), 20),

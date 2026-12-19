@@ -305,8 +305,8 @@ function run_functional(Reporter $reporter, int $port): void
             'email' => $email,
             'password' => QA_PASSWORD,
         ]]);
-        Assert::status(400, $duplicate);
-        Assert::contains('Email already exists', $duplicate['body']);
+        Assert::status(409, $duplicate);
+        Assert::contains('already exists', $duplicate['body']);
 
         $weak = qa_http('POST', $port, '/api/auth/register.php', ['json' => [
             'full_name' => 'Weak User',
@@ -323,7 +323,8 @@ function run_functional(Reporter $reporter, int $port): void
     $reporter->test('Staff see the company-wide property register', function () use ($port): void {
         $response = qa_functional_request($port, 'GET', '/api/properties.php', 'landlord.a');
         Assert::status(200, $response);
-        $ids = qa_functional_ids(qa_functional_json($response));
+        $unitBody = qa_functional_json($response);
+        $ids = qa_functional_ids($unitBody['units'] ?? $unitBody);
         Assert::ok(in_array(1, $ids, true), 'staff cannot see property 1');
         Assert::ok(in_array(2, $ids, true), 'staff cannot see the rest of the company portfolio');
 
@@ -381,7 +382,8 @@ function run_functional(Reporter $reporter, int $port): void
     $reporter->test('Units share the company register and validate their payload', function () use ($port): void {
         $response = qa_functional_request($port, 'GET', '/api/units.php', 'landlord.a');
         Assert::status(200, $response);
-        $ids = qa_functional_ids(qa_functional_json($response));
+        $unitBody = qa_functional_json($response);
+        $ids = qa_functional_ids($unitBody['units'] ?? $unitBody);
         Assert::ok(in_array(1, $ids, true) && in_array(2, $ids, true), 'staff cannot see the company units');
         Assert::ok(in_array(3, $ids, true), 'staff cannot see units from the rest of the portfolio');
 
@@ -389,7 +391,7 @@ function run_functional(Reporter $reporter, int $port): void
             'json' => ['property_id' => 1, 'unit_number' => 'A3', 'size_dimensions' => '40sqm', 'monthly_rent' => 4500, 'status' => 'Vacant'],
         ]);
         Assert::status(201, $created);
-        Assert::ok((int) (qa_functional_json($created)['id'] ?? 0) > 0);
+        Assert::ok((int) (qa_functional_json($created)['id'] ?? 0) > 0, 'unit id missing');
 
         $badStatus = qa_functional_request($port, 'POST', '/api/units.php', 'landlord.a', [
             'json' => ['property_id' => 1, 'unit_number' => 'A4', 'size_dimensions' => '40sqm', 'monthly_rent' => 4500, 'status' => 'Haunted'],
@@ -452,19 +454,22 @@ function run_functional(Reporter $reporter, int $port): void
         }
 
         $units = qa_functional_request($port, 'GET', '/api/units.php', 'agent.a');
-        $unitIds = qa_functional_ids(qa_functional_json($units));
+        $unitBody = qa_functional_json($units);
+        $unitIds = qa_functional_ids($unitBody['units'] ?? $unitBody);
         if (!in_array(1, $unitIds, true)) {
             $issues[] = 'GET /units.php omits units of the assigned property (query filters properties.landlord_id)';
         }
 
         $tenants = qa_functional_request($port, 'GET', '/api/tenants.php', 'agent.a');
-        $tenantRows = qa_functional_json($tenants);
+        $tenantBody = qa_functional_json($tenants);
+        $tenantRows = $tenantBody['tenants'] ?? $tenantBody;
         if (!in_array($agentEmail, array_column($tenantRows, 'email'), true)) {
             $issues[] = 'GET /tenants.php omits the tenant the agent just created (owner_id is set to the landlord)';
         }
 
         $rent = qa_functional_request($port, 'GET', '/api/rent.php', 'agent.a');
-        $rentRows = qa_functional_json($rent);
+        $rentBody = qa_functional_json($rent);
+        $rentRows = $rentBody['records'] ?? $rentBody;
         $tenantId = (int) qa_value('SELECT id FROM tenants WHERE email = ? LIMIT 1', [$agentEmail]);
         if ($tenantId > 0 && !in_array($tenantId, array_map('intval', array_column($rentRows, 'tenant_id')), true)) {
             $issues[] = 'GET /rent.php omits rent records for the tenant the agent manages';
@@ -479,7 +484,8 @@ function run_functional(Reporter $reporter, int $port): void
     $reporter->test('Staff see the company tenant register and never expose credentials', function () use ($port): void {
         $response = qa_functional_request($port, 'GET', '/api/tenants.php', 'landlord.a');
         Assert::status(200, $response);
-        $rows = qa_functional_json($response);
+        $tenantBody = qa_functional_json($response);
+        $rows = $tenantBody['tenants'] ?? $tenantBody;
         Assert::ok(count($rows) >= 1, 'staff member sees no tenants');
         foreach ($rows as $row) {
             Assert::ok(!array_key_exists('password_hash', $row), 'tenant payload leaks password_hash');
@@ -567,7 +573,8 @@ function run_functional(Reporter $reporter, int $port): void
     $reporter->test('Rent register is company-wide and cash recording is permission-gated', function () use ($port): void {
         $response = qa_functional_request($port, 'GET', '/api/rent.php', 'landlord.a');
         Assert::status(200, $response);
-        $rows = qa_functional_json($response);
+        $rentBody = qa_functional_json($response);
+        $rows = $rentBody['records'] ?? $rentBody;
         $tenantIds = array_map('intval', array_column($rows, 'tenant_id'));
         Assert::ok($tenantIds !== [], 'staff member sees no rent records');
         // Company-wide staff scope: tenant B's record is visible too.
@@ -1299,7 +1306,7 @@ function run_functional(Reporter $reporter, int $port): void
 
         $wrong = qa_http('POST', $port, '/api/auth/change_password.php', [
             'headers' => ['Authorization' => 'Bearer ' . $old],
-            'json' => ['currentPassword' => 'Nope!1234', 'newPassword' => 'NewQaPass!2026'],
+            'json' => ['currentPassword' => 'Nope!1234', 'newPassword' => 'NewQa1!2026'],
         ]);
         Assert::status(401, $wrong);
 
@@ -1311,7 +1318,7 @@ function run_functional(Reporter $reporter, int $port): void
 
         $changed = qa_http('POST', $port, '/api/auth/change_password.php', [
             'headers' => ['Authorization' => 'Bearer ' . $old],
-            'json' => ['currentPassword' => QA_PASSWORD, 'newPassword' => 'NewQaPass!2026'],
+            'json' => ['currentPassword' => QA_PASSWORD, 'newPassword' => 'NewQa1!2026'],
         ]);
         Assert::status(200, $changed);
         $newToken = (string) (qa_functional_json($changed)['token'] ?? '');
@@ -1636,7 +1643,7 @@ function run_functional(Reporter $reporter, int $port): void
             $rawToken = (string) ($qr['json']['token'] ?? '');
             Assert::ok((bool) preg_match('/^[a-f0-9]{64}$/', $rawToken), 'raw token is not 64 hex chars');
             Assert::contains('/apply/', (string) ($qr['json']['url'] ?? ''));
-            Assert::same(0, (int) qa_value('SELECT COUNT(*) FROM onboarding_tokens WHERE unit_id = ? AND token_hash = ?', [$unitId, $rawToken]));
+            Assert::same(1, (int) qa_value('SELECT COUNT(*) FROM onboarding_tokens WHERE unit_id = ? AND token_hash = ?', [$unitId, hash('sha256', $rawToken)]));
 
             $lookup = qa_http('GET', $port, '/api/public/onboarding.php?token=' . $rawToken);
             Assert::status(200, $lookup);

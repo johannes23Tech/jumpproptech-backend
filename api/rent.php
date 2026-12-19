@@ -59,7 +59,12 @@ function rent_tenant_id_for_user(object $user, bool $isStaff): ?int
     }
 
     $tenantsCol = getCollection('tenants');
-    $doc = $tenantsCol->findOne(['user_id' => (string) $user->user_id]);
+    $doc = $tenantsCol->findOne([
+        '$or' => [
+            ['user_id' => (int) $user->user_id],
+            ['user_id' => (string) $user->user_id],
+        ],
+    ]);
     if (!$doc) {
         return null;
     }
@@ -177,7 +182,7 @@ if ($method === 'GET') {
         }
 
         $unitsCol = getCollection('units');
-        $unitDoc = $unitsCol->findOne(['_id' => $r['unit_id']]);
+        $unitDoc = $unitsCol->findOne(['legacy_id' => (int) ($r['unit_id'] ?? 0)]);
         if ($unitDoc) {
             $unitDoc = docToArray($unitDoc);
             $r['unit_number'] = $unitDoc['unit_number'] ?? '';
@@ -270,7 +275,7 @@ if ($method === 'POST') {
     }
 
     // Resolve the period for this rent record and enforce write access.
-    $recordPeriodKey = $record['month_for'] ?? '';
+    $recordPeriodKey = substr((string) ($record['month_for'] ?? ''), 0, 7);
     $recordPeriodState = stateFor($recordPeriodKey, $record);
 
     if ($recordPeriodState === PERIOD_HIDDEN) {
@@ -306,7 +311,7 @@ if ($method === 'POST') {
         }
 
         $proofUrl = security_clean_text($data->proof_url ?? '', 500);
-        if ($proofUrl === null) {
+        if ($proofUrl === '' || strpos($proofUrl, 'https://res.cloudinary.com/') !== 0) {
             security_json_response(400, ["message" => 'Upload proof of payment before submitting.']);
         }
 
@@ -417,7 +422,12 @@ if ($method === 'POST') {
             $rentsCol = getCollection('rent_payments');
             $rentsCol->updateOne(
                 ['legacy_id' => $paymentId],
-                ['$set' => ['receipt_id' => $receipt['id']]],
+                ['$set' => [
+                    'status' => 'verified',
+                    'receipt_id' => $receipt['id'],
+                    'verified_by' => (int) $user->user_id,
+                    'verified_at' => new DateTime(),
+                ]],
                 ['writeConcern' => new \MongoDB\Driver\WriteConcern('majority', 10000)]
             );
         } else {

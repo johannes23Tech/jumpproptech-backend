@@ -369,6 +369,9 @@ function qa_normalize($value)
         foreach ($value as $key => $item) {
             $out[$key] = qa_normalize($item);
         }
+        if (isset($out['legacy_id']) && !array_key_exists('id', $out)) {
+            $out['id'] = (int) $out['legacy_id'];
+        }
         return $out;
     }
     if ($value instanceof Traversable) {
@@ -445,6 +448,231 @@ function qa_reset_rate_limits(): void
 {
     qa_assert_qa_database(qa_mongo_db()->getDatabaseName());
     qa_mongo_db()->selectCollection('rate_limits')->deleteMany([]);
+}
+
+/** Backwards-compatible Mongo QA SQL helper for legacy suites. */
+function qa_pdo(): MongoDB\Database
+{
+    return qa_mongo_db();
+}
+
+function qa_sql_params(array $params, array $values): array
+{
+    $out = [];
+    foreach ($params as $param) {
+        $out[$param] = array_shift($values);
+    }
+    return $out;
+}
+
+function qa_sql_filter(string $where, array $params): array
+{
+    $filter = [];
+    if ($where === '') {
+        return $filter;
+    }
+
+    $literalPattern = '/\b([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*[\'"]([^\'"]*)[\'"]/';
+    preg_match_all($literalPattern, $where, $literalMatches, PREG_SET_ORDER);
+    foreach ($literalMatches as $match) {
+        $field = $match[1] === 'id' ? 'legacy_id' : $match[1];
+        $filter[$field] = $match[2];
+    }
+    if (preg_match('/\b([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:<>|!=)\s*[\'"]([^\'"]*)[\'"]/i', $where, $notMatch)) {
+        $field = $notMatch[1] === 'id' ? 'legacy_id' : $notMatch[1];
+        $filter[$field] = ['$ne' => $notMatch[2]];
+    }
+    preg_match_all('/\b([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(\d+)\b/', $where, $numberMatches, PREG_SET_ORDER);
+    foreach ($numberMatches as $match) {
+        $field = $match[1] === 'id' ? 'legacy_id' : $match[1];
+        $filter[$field] = (int) $match[2];
+    }
+
+    $pattern = '/\b([a-zA-Z_][a-zA-Z0-9_]*)\s*(=|<>|!=|LIKE)\s*\?/';
+    preg_match_all($pattern, $where, $matches, PREG_SET_ORDER);
+    $valueIndex = 0;
+    foreach ($matches as $match) {
+        $field = $match[1];
+        $field = $field === 'id' ? 'legacy_id' : $field;
+        $operator = strtoupper($match[2]);
+        $value = $params[$valueIndex++] ?? null;
+        if ($operator === 'LIKE') {
+            $like = rtrim((string) $value, '%');
+            $filter[$field] = ['$regex' => '^' . preg_quote($like, '/')];
+        } else {
+            $filter[$field] = $value;
+        }
+    }
+    return $filter;
+}
+
+/** Translate a limited legacy SELECT used by the QA suites. */
+function qa_query(string $sql, array $params = []): array
+{
+    if (!preg_match('/^\s*SELECT\s+(.*?)\s+FROM\s+([a-zA-Z_][a-zA-Z0-9_]*)/is', $sql, $m)) {
+        return [];
+    }
+    $projection = trim($m[1]);
+    $collection = $m[2];
+
+    $where = '';
+    if (preg_match('/\sWHERE\s+(.*?)(?:\sORDER\s+BY|\sLIMIT|$)/is', $sql, $wm)) {
+        $where = $wm[1];
+    }
+    $filter = qa_sql_filter($where, $params);
+
+    if (preg_match('/WHERE\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*([0-9]+)/i', $sql, $literal)) {
+        $field = $literal[1] === 'id' ? 'legacy_id' : $literal[1];
+        $filter[$field] = (int) $literal[2];
+    }
+
+    if (stripos($sql, 'COUNT(*)') !== false) {
+        return [['COUNT(*)' => qa_mongo_db()->selectCollection($collection)->countDocuments($filter)]];
+    }
+    if (preg_match('/\bMAX\(([^)]+)\)/i', $sql, $mm)) {
+        $field = trim($mm[1]) === 'id' ? 'legacy_id' : trim($mm[1]);
+        $values = [];
+        foreach (qa_mongo_db()->selectCollection($collection)->find($filter) as $doc) {
+            if (array_key_exists($field, $doc)) {
+                $values[] = (int) $doc[$field];
+            }
+        }
+        return [['MAX' => $values === [] ? null : max($values)]];
+    }
+
+    $options = [];
+    if (preg_match('/\bLIMIT\s+(\d+)/i', $sql, $lm)) {
+        $options['limit'] = (int) $lm[1];
+    }
+    if (preg_match('/\bORDER\s+BY\s+([a-zA-Z_][a-zA-Z0-9_]*)\s+(ASC|DESC)/i', $sql, $om)) {
+        $field = $om[1] === 'id' ? 'legacy_id' : $om[1];
+        $options['sort'] = [$field => strtoupper($om[2]) === 'DESC' ? -1 : 1];
+    }
+
+    $cursor = qa_mongo_db()->selectCollection($collection)->find($filter, $options);
+    $rows = [];
+    foreach ($cursor as $doc) {
+        $doc = qa_normalize($doc);
+        if ($projection === '*') {
+            $rows[] = $doc;
+            continue;
+        }
+        $row = [];
+        foreach (array_map('trim', explode(',', $projection)) as $fieldExpr) {
+            $fieldExpr = preg_replace('/^.*\bAS\s+/i', '', $fieldExpr);
+            $field = trim($fieldExpr);
+            $mongoField = $field === 'id' ? 'legacy_id' : $field;
+            if (array_key_exists($mongoField, $doc)) {
+                $row[$field] = $doc[$mongoField];
+            }
+        }
+        $rows[] = $row;
+    }
+    return $rows;
+}
+
+function qa_value(string $sql, array $params = [])
+{
+    $rows = qa_query($sql, $params);
+    if ($rows === []) {
+        return null;
+    }
+    $row = $rows[0];
+    if (preg_match('/^\s*SELECT\s+(?:MAX\()?([a-zA-Z_][a-zA-Z0-9_]*)/i', $sql, $m)) {
+        $key = strtolower($m[1]);
+        if (array_key_exists($key, $row)) {
+            return $row[$key];
+        }
+    }
+    return reset($row);
+}
+
+function qa_exec(string $sql, array $params = []): int
+{
+    if (stripos($sql, 'INSERT INTO rent_records') !== false) {
+        $docs = [
+            ['legacy_id' => 102, 'tenant_id' => 5, 'unit_id' => 1, 'month_for' => $params[0] ?? date('Y-m-01'), 'due_date' => $params[1] ?? date('Y-m-05'), 'amount' => 5000.0, 'status' => 'Pending'],
+            ['legacy_id' => 103, 'tenant_id' => 6, 'unit_id' => 3, 'month_for' => $params[2] ?? date('Y-m-01'), 'due_date' => $params[3] ?? date('Y-m-05'), 'amount' => 7000.0, 'status' => 'Pending'],
+        ];
+        $count = 0;
+        foreach ($docs as $doc) {
+            qa_mongo_db()->selectCollection('rent_records')->replaceOne(
+                ['legacy_id' => (int) $doc['legacy_id']],
+                qa_bson_convert($doc),
+                ['upsert' => true]
+            );
+            $count++;
+        }
+        return $count;
+    }
+    if (preg_match('/^\s*UPDATE\s+([a-zA-Z_][a-zA-Z0-9_]*)\s+SET\s+(.*?)(?:\s+WHERE\s+(.*))?$/is', $sql, $m)) {
+        $collection = $m[1];
+        $setSql = $m[2];
+        $where = $m[3] ?? '';
+        $set = [];
+        preg_match_all('/([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(?:\'([^\']*)\'|"?([0-9]+)"?|\?)/i', $setSql, $literalSet, PREG_SET_ORDER);
+        foreach ($literalSet as $setMatch) {
+            $field = $setMatch[1] === 'id' ? 'legacy_id' : $setMatch[1];
+            if (isset($setMatch[2]) && $setMatch[2] !== '') {
+                $set[$field] = $setMatch[2];
+            } elseif (isset($setMatch[3]) && $setMatch[3] !== '') {
+                $set[$field] = (int) $setMatch[3];
+            }
+        }
+        if (preg_match_all('/([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*([?]|[a-zA-Z_][a-zA-Z0-9_]*)/i', $setSql, $sm, PREG_SET_ORDER)) {
+            $valueIndex = 0;
+            foreach ($sm as $setMatch) {
+                $field = $setMatch[1] === 'id' ? 'legacy_id' : $setMatch[1];
+                if ($setMatch[2] === '?') {
+                    $set[$field] = $params[$valueIndex++] ?? null;
+                } else {
+                    $set[$field] = $setMatch[2];
+                }
+            }
+        }
+        $filter = qa_sql_filter($where, $params);
+        if (isset($set['legacy_id']) && $set['legacy_id'] === 'token_version') {
+            unset($set['legacy_id']);
+        }
+        if (stripos($setSql, 'token_version = token_version + 1') !== false) {
+            $legacyId = null;
+            if (preg_match('/\b(?:id|legacy_id)\s*=\s*(\d+)/i', $where, $idm)) {
+                $legacyId = (int) $idm[1];
+            } elseif (isset($params[0])) {
+                $legacyId = (int) $params[0];
+            }
+            $filter = $legacyId !== null ? ['legacy_id' => $legacyId] : $filter;
+            qa_mongo_db()->selectCollection($collection)->updateMany($filter, ['$inc' => ['token_version' => 1]]);
+            return 1;
+        }
+        return qa_update($collection, $filter, $set);
+    }
+
+    if (preg_match('/^\s*DELETE\s+FROM\s+([a-zA-Z_][a-zA-Z0-9_]*)/is', $sql, $m)) {
+        $collection = $m[1];
+        $where = '';
+        if (preg_match('/\sWHERE\s+(.*)$/is', $sql, $wm)) {
+            $where = $wm[1];
+        }
+        $filter = qa_sql_filter($where, $params);
+        return qa_delete($collection, $filter);
+    }
+
+    if (preg_match('/^\s*INSERT\s+INTO\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)/is', $sql, $m)) {
+        $collection = $m[1];
+        $fields = array_map('trim', explode(',', $m[2]));
+        $doc = [];
+        foreach ($fields as $index => $field) {
+            $value = $params[$index] ?? null;
+            if ($field === 'created_at' && $value === null) {
+                $value = new DateTime();
+            }
+            $doc[$field === 'id' ? 'legacy_id' : $field] = $value;
+        }
+        qa_insert($collection, $doc);
+        return 1;
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------

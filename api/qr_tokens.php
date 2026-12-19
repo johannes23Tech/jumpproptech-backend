@@ -98,7 +98,7 @@ if ($method === 'POST') {
     }
 
     $frontendUrl = getenv('FRONTEND_URL') ?: 'https://jumpproptech-frontend.vercel.app';
-    $qrUrl = $frontendUrl . '/apply-unit/' . $token;
+    $qrUrl = $frontendUrl . '/apply/' . $token;
 
     $insert = db_insert('qr_tokens', [
         'unit_id' => $unitId,
@@ -109,6 +109,15 @@ if ($method === 'POST') {
         'route' => $route !== '' ? $route : null,
         'url' => $qrUrl,
         'created_by' => (int) $user->user_id,
+    ]);
+    db_insert('onboarding_tokens', [
+        'unit_id' => $unitId,
+        'token_hash' => hash('sha256', $token),
+        'expires_at' => $expiresAt,
+        'revoked_at' => null,
+        'used_at' => null,
+        'route' => $route !== '' ? $route : null,
+        'url' => $qrUrl,
     ]);
 
     $qrId = (int) $insert['id'];

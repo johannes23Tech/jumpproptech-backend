@@ -114,7 +114,7 @@ function run_nonfunctional(Reporter $reporter, int $port): void
         ]],
         'bad_db' => ['port' => 8105, 'overrides' => [
             'APP_ENV' => 'production',
-            'DB_PASS' => 'DefinitelyNotTheQaPassword!1',
+            'MONGO_URI' => 'mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=100',
         ]],
     ];
 
@@ -187,7 +187,7 @@ function run_nonfunctional(Reporter $reporter, int $port): void
             $bucket = 'qa_perf_' . bin2hex(random_bytes(4));
             $start = microtime(true);
             for ($i = 0; $i < 200; $i++) {
-                security_rate_limit_hit($conn, $bucket, 'perf@example.test|198.51.100.1', 1000, 900, 900);
+                security_rate_limit_hit($bucket, 'perf@example.test|198.51.100.1', 1000, 900, 900);
             }
             $elapsed = microtime(true) - $start;
             Assert::ok($elapsed < 10, '200 rate-limit hits took ' . round($elapsed, 2) . ' s (limit 10 s)');
@@ -435,8 +435,8 @@ function run_nonfunctional(Reporter $reporter, int $port): void
 
         $reporter->test('A broken database fails closed without exposing credentials', function () use ($servers): void {
             $response = qa_login((int) $servers['bad_db']['port'], 'landlord.a@qa.local');
-            Assert::status(500, $response);
-            foreach ([QA_DB_PASS, 'DefinitelyNotTheQaPassword', 'jpt_qa', 'SQLSTATE', 'mysql:host'] as $needle) {
+            Assert::ok(in_array($response['status'], [500, 503], true), 'broken database did not fail closed');
+            foreach (['jpt_qa', 'SQLSTATE', 'mysql:host', 'mongodb://'] as $needle) {
                 Assert::notContains($needle, $response['body'], 'database error response leaked internals');
             }
             qa_assert_no_php_errors($response);

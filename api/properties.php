@@ -54,6 +54,7 @@ if ($method === 'GET') {
 // --- POST: Create Property ---
 if ($method === 'POST') {
     permission_require($actor, 'properties.manage');
+    $propertiesCol = getCollection('properties');
 
     $data = json_decode(file_get_contents("php://input"));
 
@@ -117,8 +118,8 @@ if ($method === 'POST') {
         'updated_at' => new DateTime(),
     ];
 
-    $result = $propertiesCol->insertOne($doc);
-    $propertyId = (string) $result->getInsertedId();
+    $insert = db_insert('properties', $doc);
+    $propertyId = (int) $insert['id'];
 
     audit_log((int) $user->user_id, 'property.created', [
         'entity_type' => 'property',

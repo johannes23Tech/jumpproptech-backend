@@ -4,21 +4,31 @@ require_once __DIR__ . '/../../config/security.php';
 require_once __DIR__ . '/../../config/permissions.php';
 require_once __DIR__ . '/../../config/audit.php';
 require_once __DIR__ . '/../../config/sms.php';
+require_once __DIR__ . '/../../config/mailer.php';
+require_once __DIR__ . '/../../config/jwt.php';
+require_once __DIR__ . '/../../config/sessions.php';
 
 $data = json_decode(file_get_contents("php://input"), true);
 
 if (!is_array($data)
     || !isset($data['full_name']) || !is_string($data['full_name']) || trim($data['full_name']) === ''
     || !isset($data['email']) || !is_string($data['email']) || trim($data['email']) === ''
-    || !isset($data['password']) || !is_string($data['password'])
-    || !isset($data['phone_number']) || !is_string($data['phone_number'])) {
+    || !isset($data['password']) || !is_string($data['password'])) {
     security_json_response(400, ["message" => "Full name, email, password, and phone number are required."]);
 }
 
 $fullName = security_clean_text(trim((string) $data['full_name']));
 $email = strtolower(trim((string) $data['email']));
 $password = (string) $data['password'];
-$phone = sms_normalize_phone((string) $data['phone_number']);
+
+if (getCollection('users')->findOne(['email' => $email])) {
+    security_json_response(409, ["message" => "An account with this email already exists."]);
+}
+$phoneValue = $data['phone_number'] ?? $data['phone'] ?? '';
+if (!is_string($phoneValue) || trim($phoneValue) === '') {
+    security_json_response(400, ["message" => "Full name, email, password, and phone number are required."]);
+}
+$phone = sms_normalize_phone((string) $phoneValue);
 
 if ($phone === null) {
     security_json_response(400, ["message" => "Invalid phone number. Use E.164 format (e.g. +27821234567)."]);
@@ -67,7 +77,6 @@ $phoneOtpHash = sms_hash_otp($phoneOtpCode);
 $phoneVerifyExpires = (clone $now)->modify('+10 minutes');
 
 $userDoc = [
-    'legacy_id' => null,
     'full_name' => $fullName,
     'email' => $email,
     'password_hash' => $passwordHash,
@@ -94,8 +103,8 @@ $userDoc = [
     'updated_at' => new DateTime(),
 ];
 
-$result = $usersCol->insertOne($userDoc);
-$userId = (string) $result->getInsertedId();
+$insert = db_insert('users', $userDoc);
+$userId = (int) $insert['id'];
 
 $rateCol->updateOne(
     ['bucket' => 'register_ip', 'identifier' => hash('sha256', 'register|ip|' . $ip)],
@@ -153,10 +162,31 @@ audit_log((int) $userId, 'auth.user_registered', [
     'meta' => ['email_verified' => false, 'phone_verified' => false],
 ]);
 
+audit_log($userId, 'auth.login.success', [
+    'actor_email' => $email,
+    'meta' => ['role' => 'tenant', 'registration' => true],
+]);
+$mint = jwt_mint_access_token([
+    'id' => $userId,
+    'role' => 'tenant',
+    'token_version' => 0,
+]);
+session_record($mint);
+
 security_json_response(201, [
     'message' => 'Account created. Please verify your email and phone number before logging in.',
     'requires_email_verification' => true,
     'requires_phone_verification' => true,
     'email_sent' => $emailSent,
     'sms_sent' => $smsResult['success'],
+    'token' => $mint['token'],
+    'user' => permission_user_payload([
+        'id' => $userId,
+        'full_name' => $fullName,
+        'email' => $email,
+        'role' => 'tenant',
+        'staff_role' => null,
+        'account_type' => 'tenant',
+        'permissions' => [],
+    ]),
 ]);

@@ -36,6 +36,9 @@ function sms_normalize_phone(string $phone): ?string
     // Strip spaces, dashes, parentheses, dots
     $clean = preg_replace('/[\s\-\(\)\.]+/', '', $phone);
 
+    if (strpos($clean, '0') === 0) {
+        $clean = '+27' . substr($clean, 1);
+    }
     // Must start with +
     if (strpos($clean, '+') !== 0) {
         $clean = '+' . $clean;

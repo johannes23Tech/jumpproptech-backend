@@ -81,7 +81,6 @@ function lease_create_draft_mongo(
     $supersedesId = ($current !== null && $current['status'] === 'active') ? (int) ($current['legacy_id'] ?? 0) : null;
 
     $doc = [
-        'legacy_id' => null,
         'tenant_id' => $tenantId,
         'unit_id' => $unitId,
         'version' => lease_next_version($tenantId),
@@ -99,10 +98,8 @@ function lease_create_draft_mongo(
         'updated_at' => new DateTime(),
     ];
 
-    $result = $leasesCol->insertOne($doc);
-    $leaseId = (string) $result->getInsertedId();
-
-    return (int) $leaseId;
+    $insert = db_insert('leases', $doc);
+    return (int) $insert['id'];
 }
 
 /**

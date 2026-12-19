@@ -37,7 +37,12 @@ $emailLock = $rateCol->findOne([
     'locked_until' => ['$gt' => $now]
 ]);
 if ($emailLock) {
-    security_json_response(429, ["message" => "Too many login attempts. Please try again later."]);
+    $retryAfter = security_rate_limit_retry('login', $emailKey);
+    security_json_response(
+        429,
+        ["message" => "Too many login attempts. Please try again later."],
+        $retryAfter > 0 ? ["Retry-After" => (string) $retryAfter] : []
+    );
 }
 
 $usersCol = getCollection('users');
@@ -63,9 +68,17 @@ if ($userDoc && $passwordOk) {
 
     $mfaEnabled = isset($userDoc['mfa_enabled']) && (int) $userDoc['mfa_enabled'] === 1;
     if ($mfaEnabled) {
+        $challengeToken = mfa_issue_challenge_token(
+            (int) ($userDoc['legacy_id'] ?? 0),
+            (int) ($userDoc['token_version'] ?? 0)
+        );
+        audit_log((int) ($userDoc['legacy_id'] ?? 0), 'auth.mfa.challenge', [
+            'actor_email' => $userDoc['email'] ?? null,
+            'outcome' => 'success',
+        ]);
         security_json_response(200, [
             "mfa_required" => true,
-            "mfa_token" => bin2hex(random_bytes(16)),
+            "mfa_token" => $challengeToken,
             "message" => "Enter the 6-digit code from your authenticator app.",
         ]);
     }
@@ -74,6 +87,11 @@ if ($userDoc && $passwordOk) {
         'id' => (int) ($userDoc['legacy_id'] ?? 0),
         'role' => $userDoc['role'] ?? 'tenant',
         'token_version' => (int) ($userDoc['token_version'] ?? 0),
+    ]);
+    session_record($mint);
+    audit_log((int) ($userDoc['legacy_id'] ?? 0), 'auth.login.success', [
+        'actor_email' => $userDoc['email'] ?? null,
+        'meta' => ['role' => permission_role_for_user($userDoc)],
     ]);
 
     security_json_response(200, [
@@ -104,7 +122,21 @@ if ($attempts && (int) $attempts['attempts'] >= LOGIN_MAX_ATTEMPTS) {
         ['bucket' => 'login', 'identifier' => hash('sha256', $emailKey)],
         ['$set' => ['locked_until' => $lockUntil]]
     );
-    security_json_response(429, ["message" => "Too many login attempts. Please try again later."]);
+    audit_log(null, 'auth.login.failure', [
+        'actor_email' => $email,
+        'outcome' => 'denied',
+        'meta' => ['reason' => 'rate_limited'],
+    ]);
+    security_json_response(
+        429,
+        ["message" => "Too many login attempts. Please try again later."],
+        ["Retry-After" => (string) LOGIN_LOCK]
+    );
 }
 
+audit_log(null, 'auth.login.failure', [
+    'actor_email' => $email,
+    'outcome' => 'failure',
+    'meta' => ['reason' => 'invalid_credentials'],
+]);
 security_json_response(401, ["message" => "Invalid credentials."]);

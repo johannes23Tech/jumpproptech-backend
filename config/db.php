@@ -80,6 +80,7 @@ function db_create_indexes(): array
             [['city' => 1], [], 'properties_city'],
         ],
         'units' => [
+            [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'units_legacy_id'],
             [['property_id' => 1], [], 'units_property_id'],
             [['status' => 1], [], 'units_status'],
             [['archived_at' => 1], [], 'units_archived_at'],
@@ -118,21 +119,35 @@ function db_create_indexes(): array
         ],
         'receipts' => [
             [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'receipts_legacy_id'],
+            [['receipt_number' => 1], ['unique' => true, 'name' => 'receipts_receipt_number'], 'receipts_receipt_number'],
             [['rent_record_id' => 1], [], 'receipts_rent_record_id'],
             [['payment_id' => 1], [], 'receipts_payment_id'],
             [['tenant_id' => 1], [], 'receipts_tenant_id'],
         ],
         'maintenance' => [
+            [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'maintenance_legacy_id'],
             [['created_at' => 1], [], 'maintenance_created_at'],
             [['status' => 1], [], 'maintenance_status'],
             [['tenant_id' => 1], [], 'maintenance_tenant_id'],
             [['unit_id' => 1], [], 'maintenance_unit_id'],
         ],
         'notifications' => [
+            [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'notifications_legacy_id'],
             [['user_id' => 1], [], 'notifications_user_id'],
             [['status' => 1], [], 'notifications_status'],
             [['created_at' => 1], [], 'notifications_created_at'],
             [['channel' => 1], [], 'notifications_channel'],
+        ],
+        'expenses' => [
+            [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'expenses_legacy_id'],
+            [['property_id' => 1], [], 'expenses_property_id'],
+            [['approval_status' => 1], [], 'expenses_approval_status'],
+        ],
+        'contractors' => [
+            [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'contractors_legacy_id'],
+        ],
+        'payments' => [
+            [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'payments_legacy_id'],
         ],
         'audit_logs' => [
             [['created_at' => 1], [], 'audit_logs_created_at'],
@@ -242,6 +257,9 @@ function db_create_indexes(): array
                     error_log("Index migration: dropped conflicting index {$collectionName}.{$ex['name']}");
                 }
 
+                if (!isset($options['name'])) {
+                    $options['name'] = $label;
+                }
                 $indexName = $collection->createIndex($keys, $options);
                 $results[$label] = [
                     'ok' => true,
@@ -480,23 +498,21 @@ function getDbConnection() {
 function db_next_legacy_id(string $collectionName): int
 {
     $counters = getCollection('counters');
-    $counter = $counters->findOne(['_id' => $collectionName]);
-
-    if ($counter === null) {
-        // Bootstrap from the highest existing id so we never collide.
-        $col = getCollection($collectionName);
-        $highest = $col->find([], [
-            'sort' => ['legacy_id' => -1],
-            'limit' => 1,
-            'projection' => ['legacy_id' => 1],
-        ])->current();
-        $max = $highest ? (int) ($highest['legacy_id'] ?? 0) : 0;
-        $counters->updateOne(
-            ['_id' => $collectionName],
-            ['$setOnInsert' => ['seq' => $max]],
-            ['upsert' => true]
-        );
+    $col = getCollection($collectionName);
+    $max = 0;
+    foreach ($col->find([], [
+        'sort' => ['legacy_id' => -1],
+        'limit' => 100,
+        'projection' => ['legacy_id' => 1],
+    ]) as $doc) {
+        $max = max($max, (int) ($doc['legacy_id'] ?? 0));
     }
+
+    $counters->updateOne(
+        ['_id' => $collectionName],
+        ['$max' => ['seq' => $max]],
+        ['upsert' => true]
+    );
 
     $result = $counters->findOneAndUpdate(
         ['_id' => $collectionName],

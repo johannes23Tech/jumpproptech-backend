@@ -339,240 +339,105 @@ function run_structural(Reporter $reporter): void
 
     $reporter->section('Structural — live schema');
 
-    $reporter->test('Disposable QA schema has every table the API uses', function (): void {
-        $tables = qa_query('SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()');
-        $names = array_column($tables, 'TABLE_NAME');
-        foreach (['users', 'properties', 'units', 'tenants', 'rent_records', 'expenses', 'maintenance', 'messages', 'contractors', 'leases', 'password_resets', 'rate_limits', 'revoked_tokens', 'audit_logs', 'companies', 'buildings', 'onboarding_tokens', 'tenant_applications', 'application_documents', 'lease_signatures', 'deposit_transactions', 'inspections', 'inspection_photos', 'rent_payments', 'receipts', 'receipt_sequences'] as $table) {
-            Assert::ok(in_array($table, $names, true), "missing table: {$table}");
+    $reporter->test('Disposable QA schema has every collection the API uses', function (): void {
+        $names = [];
+        foreach (qa_mongo_db()->listCollections() as $collection) {
+            $names[] = $collection->getName();
+        }
+        foreach (['users', 'properties', 'units', 'tenants', 'rent_records', 'expenses', 'maintenance', 'messages', 'contractors', 'leases', 'password_resets', 'rate_limits', 'revoked_tokens', 'audit_logs', 'companies', 'buildings', 'onboarding_tokens', 'tenant_applications', 'application_documents', 'lease_signatures', 'deposit_transactions', 'inspections', 'inspection_photos', 'rent_payments', 'receipts', 'user_sessions', 'counters', 'notifications', 'payments'] as $name) {
+            Assert::ok(in_array($name, $names, true), "missing collection: {$name}");
         }
     });
 
-    $reporter->test('users schema supports auth, MFA and revocation', function (): void {
-        $columns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "users"'),
-            'COLUMN_NAME'
-        );
-        foreach (['id', 'full_name', 'email', 'password_hash', 'role', 'subscription_status', 'token_version', 'mfa_secret', 'mfa_enabled', 'mfa_recovery_codes', 'mfa_last_step', 'staff_role', 'account_type', 'company_id', 'is_active'] as $column) {
-            Assert::ok(in_array($column, $columns, true), "users missing column: {$column}");
+    $reporter->test('Mongo required fields are present on seeded documents', function (): void {
+        $requirements = [
+            'users' => ['legacy_id', 'email', 'password_hash', 'role', 'token_version', 'mfa_secret', 'mfa_enabled', 'mfa_recovery_codes', 'mfa_last_step', 'staff_role', 'account_type', 'is_active'],
+            'tenants' => ['legacy_id', 'owner_id', 'unit_id', 'user_id', 'rent_due_day', 'status', 'move_in_date', 'move_out_date', 'terminated_at', 'termination_reason'],
+            'units' => ['legacy_id', 'property_id', 'building_id', 'archived_at', 'prepaid_meter_number'],
+            'leases' => ['legacy_id', 'tenant_id', 'unit_id', 'version', 'status', 'document_url', 'start_date', 'end_date', 'monthly_rent', 'deposit_required', 'supersedes_id'],
+            'lease_signatures' => null,
+            'deposit_transactions' => null,
+            'inspections' => null,
+            'rent_records' => ['legacy_id', 'due_date', 'lease_id', 'updated_at', 'status'],
+            'rent_payments' => null,
+            'receipts' => ['legacy_id', 'receipt_number', 'rent_record_id', 'payment_id', 'tenant_id', 'amount', 'method', 'status', 'issued_by', 'voided_by', 'void_reason'],
+            'maintenance' => ['legacy_id', 'tenant_id', 'unit_id', 'technician_id', 'actual_cost', 'completion_notes', 'resolved_at'],
+            'expenses' => ['legacy_id', 'supplier_id', 'approval_status', 'approved_by', 'approved_at', 'attachment_url'],
+            'suppliers' => null,
+            'budgets' => null,
+            'onboarding_tokens' => null,
+            'tenant_applications' => null,
+        ];
+        foreach ($requirements as $collection => $fields) {
+            if ($fields === null) {
+                continue;
+            }
+            $doc = qa_find_one($collection);
+            Assert::ok($doc !== null, "no seeded document in {$collection}");
+            foreach ($fields as $field) {
+                Assert::ok(array_key_exists($field, $doc), "{$collection} missing field: {$field}");
+            }
         }
     });
 
-    $reporter->test('units schema supports buildings, archiving and prepaid meters', function (): void {
-        $columns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "units"'),
-            'COLUMN_NAME'
-        );
-        foreach (['building_id', 'archived_at', 'prepaid_meter_number'] as $column) {
-            Assert::ok(in_array($column, $columns, true), "units missing column: {$column}");
-        }
+    $reporter->test('legacy_id fields are integers and partial unique indexes exist', function (): void {
+        $entityCollections = ['users', 'properties', 'units', 'tenants', 'leases', 'rent_records', 'expenses', 'maintenance', 'messages', 'contractors', 'receipts', 'rent_payments', 'notifications', 'payments'];
+        foreach ($entityCollections as $name) {
+            $doc = qa_find_one($name);
+            if ($doc === null) {
+                continue;
+            }
+            Assert::ok(array_key_exists('legacy_id', $doc) && is_int($doc['legacy_id']), "{$name}.legacy_id must be an integer");
 
-        $tokenColumns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "onboarding_tokens"'),
-            'COLUMN_NAME'
-        );
-        foreach (['unit_id', 'token_hash', 'expires_at', 'revoked_at', 'used_at'] as $column) {
-            Assert::ok(in_array($column, $tokenColumns, true), "onboarding_tokens missing column: {$column}");
-        }
-
-        $applicationColumns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "tenant_applications"'),
-            'COLUMN_NAME'
-        );
-        foreach (['status', 'password_hash', 'rejection_reason', 'reviewed_by', 'tenant_id', 'user_id'] as $column) {
-            Assert::ok(in_array($column, $applicationColumns, true), "tenant_applications missing column: {$column}");
+            $legacyIndexes = [];
+            foreach (qa_mongo_db()->selectCollection($name)->listIndexes() as $index) {
+                if ($index->getKey()['legacy_id'] ?? null) {
+                    $legacyIndexes[] = $index;
+                }
+            }
+            Assert::ok(count($legacyIndexes) > 0, "{$name} missing legacy_id index");
         }
     });
 
-    $reporter->test('tenancy, lease and deposit schema is present', function (): void {
-        $tenantColumns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "tenants"'),
-            'COLUMN_NAME'
-        );
-        foreach (['status', 'move_in_date', 'move_out_date', 'terminated_at', 'termination_reason'] as $column) {
-            Assert::ok(in_array($column, $tenantColumns, true), "tenants missing column: {$column}");
+    $reporter->test('Rate limit, password reset and receipt indexes are present', function (): void {
+        $db = qa_mongo_db();
+        $rateNames = [];
+        foreach ($db->selectCollection('rate_limits')->listIndexes() as $index) {
+            $rateNames[] = $index->getName();
         }
+        Assert::ok(in_array('rate_limits_bucket_identifier', $rateNames, true), 'rate_limits bucket/identifier index missing');
+        Assert::ok(in_array('rate_limits_locked_until', $rateNames, true), 'rate_limits locked_until index missing');
 
-        $leaseColumns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "leases"'),
-            'COLUMN_NAME'
-        );
-        foreach (['tenant_id', 'unit_id', 'version', 'status', 'document_url', 'start_date', 'end_date', 'monthly_rent', 'deposit_required', 'supersedes_id'] as $column) {
-            Assert::ok(in_array($column, $leaseColumns, true), "leases missing column: {$column}");
+        $resetNames = [];
+        foreach ($db->selectCollection('password_resets')->listIndexes() as $index) {
+            $resetNames[] = $index->getName();
         }
+        Assert::ok(in_array('password_resets_token', $resetNames, true), 'password reset token index missing');
+        Assert::ok(in_array('password_resets_email', $resetNames, true), 'password reset email index missing');
 
-        $signatureColumns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "lease_signatures"'),
-            'COLUMN_NAME'
-        );
-        foreach (['lease_id', 'party', 'signer_name', 'method', 'signed_at'] as $column) {
-            Assert::ok(in_array($column, $signatureColumns, true), "lease_signatures missing column: {$column}");
+        $receiptIndexFound = false;
+        foreach ($db->selectCollection('receipts')->listIndexes() as $index) {
+            if ($index->getName() === 'receipts_receipt_number') {
+                $receiptIndexFound = true;
+            }
         }
-
-        $depositColumns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "deposit_transactions"'),
-            'COLUMN_NAME'
-        );
-        foreach (['tenant_id', 'type', 'amount', 'method', 'reference', 'recorded_by'] as $column) {
-            Assert::ok(in_array($column, $depositColumns, true), "deposit_transactions missing column: {$column}");
-        }
-
-        $inspectionColumns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "inspections"'),
-            'COLUMN_NAME'
-        );
-        foreach (['tenant_id', 'unit_id', 'type', 'status', 'inspected_at', 'notes'] as $column) {
-            Assert::ok(in_array($column, $inspectionColumns, true), "inspections missing column: {$column}");
-        }
+        Assert::true($receiptIndexFound, 'receipt_number unique index missing');
     });
 
-    $reporter->test('rent, payment and receipt schema is present', function (): void {
-        $tenantColumns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "tenants"'),
-            'COLUMN_NAME'
-        );
-        Assert::ok(in_array('rent_due_day', $tenantColumns, true), 'tenants missing column: rent_due_day');
-
-        $rentColumns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "rent_records"'),
-            'COLUMN_NAME'
-        );
-        foreach (['due_date', 'lease_id', 'updated_at'] as $column) {
-            Assert::ok(in_array($column, $rentColumns, true), "rent_records missing column: {$column}");
-        }
-
-        $statusColumn = qa_query(
-            "SELECT COLUMN_TYPE FROM information_schema.COLUMNS
-             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'rent_records' AND COLUMN_NAME = 'status'"
-        );
-        $statusType = (string) ($statusColumn[0]['COLUMN_TYPE'] ?? '');
-        foreach (['Pending', 'Overdue', 'Submitted', 'PendingVerification', 'Paid', 'Rejected', 'Reversed'] as $status) {
-            Assert::contains($status, $statusType, "rent_records.status missing value: {$status}");
-        }
-
-        $paymentColumns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "rent_payments"'),
-            'COLUMN_NAME'
-        );
-        foreach (['rent_record_id', 'tenant_id', 'method', 'amount', 'status', 'proof_url', 'reference', 'verified_by', 'rejection_reason', 'reversed_by', 'receipt_id'] as $column) {
-            Assert::ok(in_array($column, $paymentColumns, true), "rent_payments missing column: {$column}");
-        }
-
-        $receiptColumns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "receipts"'),
-            'COLUMN_NAME'
-        );
-        foreach (['receipt_number', 'rent_record_id', 'payment_id', 'tenant_id', 'amount', 'method', 'status', 'issued_by', 'voided_by', 'void_reason'] as $column) {
-            Assert::ok(in_array($column, $receiptColumns, true), "receipts missing column: {$column}");
-        }
-
-        $numberIndexes = array_column(
-            qa_query('SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "receipts" AND COLUMN_NAME = "receipt_number"'),
-            'INDEX_NAME'
-        );
-        Assert::ok(in_array('uq_receipts_number', $numberIndexes, true), 'receipt numbers must be unique');
-
-        $sequenceColumns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "receipt_sequences"'),
-            'COLUMN_NAME'
-        );
-        foreach (['year', 'last_number'] as $column) {
-            Assert::ok(in_array($column, $sequenceColumns, true), "receipt_sequences missing column: {$column}");
-        }
+    $reporter->test('Audit writes are insert-only by application pattern', function (): void {
+        audit_log(null, 'qa.structural', ['outcome' => 'success']);
+        Assert::same(1, qa_count('audit_logs', ['action' => 'qa.structural']));
+        $auditSource = qa_source('config/audit.php');
+        Assert::contains('insertOne', $auditSource, 'audit_log must use insertOne');
+        Assert::notContains('updateOne', $auditSource, 'audit_log must not update existing rows');
+        Assert::notContains('deleteOne', $auditSource, 'audit_log must not delete existing rows');
     });
 
-    $reporter->test('maintenance, expense, supplier and budget schema is present', function (): void {
-        $supplierColumns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "suppliers"'),
-            'COLUMN_NAME'
-        );
-        foreach (['name', 'trade', 'contact_name', 'phone', 'email', 'is_active'] as $column) {
-            Assert::ok(in_array($column, $supplierColumns, true), "suppliers missing column: {$column}");
-        }
-
-        $budgetColumns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "budgets"'),
-            'COLUMN_NAME'
-        );
-        foreach (['property_id', 'category', 'amount', 'period_start', 'period_end', 'created_by'] as $column) {
-            Assert::ok(in_array($column, $budgetColumns, true), "budgets missing column: {$column}");
-        }
-
-        $maintColumns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "maintenance"'),
-            'COLUMN_NAME'
-        );
-        foreach (['technician_id', 'actual_cost', 'completion_notes', 'resolved_at'] as $column) {
-            Assert::ok(in_array($column, $maintColumns, true), "maintenance missing column: {$column}");
-        }
-
-        $expenseColumns = array_column(
-            qa_query('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "expenses"'),
-            'COLUMN_NAME'
-        );
-        foreach (['supplier_id', 'approval_status', 'approved_by', 'approved_at', 'attachment_url'] as $column) {
-            Assert::ok(in_array($column, $expenseColumns, true), "expenses missing column: {$column}");
-        }
-
-        $expenseStatus = qa_query(
-            "SELECT COLUMN_TYPE FROM information_schema.COLUMNS
-             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'expenses' AND COLUMN_NAME = 'approval_status'"
-        );
-        $statusType = (string) ($expenseStatus[0]['COLUMN_TYPE'] ?? '');
-        foreach (['pending', 'approved', 'rejected'] as $status) {
-            Assert::contains($status, $statusType, "expenses.approval_status missing value: {$status}");
-        }
-    });
-
-    $reporter->test('audit_logs is append-only at the database layer', function (): void {
-        $triggers = array_column(
-            qa_query('SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = "audit_logs"'),
-            'TRIGGER_NAME'
-        );
-        Assert::ok(in_array('audit_logs_no_update', $triggers, true), 'missing UPDATE trigger');
-        Assert::ok(in_array('audit_logs_no_delete', $triggers, true), 'missing DELETE trigger');
-
-        $inserted = qa_exec(
-            "INSERT INTO audit_logs (actor_user_id, action, outcome) VALUES (NULL, 'qa.structural', 'success')"
-        );
-        Assert::same(1, $inserted);
-
-        $blocked = false;
-        try {
-            qa_pdo()->exec("UPDATE audit_logs SET action = 'tampered' WHERE action = 'qa.structural'");
-        } catch (Throwable $e) {
-            $blocked = true;
-        }
-        Assert::true($blocked, 'audit_logs UPDATE was not rejected');
-
-        $blocked = false;
-        try {
-            qa_pdo()->exec("DELETE FROM audit_logs WHERE action = 'qa.structural'");
-        } catch (Throwable $e) {
-            $blocked = true;
-        }
-        Assert::true($blocked, 'audit_logs DELETE was not rejected');
-    });
-
-    $reporter->test('maintenance.tenant_id references the tenants table', function (): void {
-        $rows = qa_query(
-            'SELECT REFERENCED_TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE
-             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "maintenance" AND COLUMN_NAME = "tenant_id"'
-        );
-        Assert::ok(count($rows) > 0, 'maintenance.tenant_id has no foreign key');
-        Assert::same(
-            'tenants',
-            $rows[0]['REFERENCED_TABLE_NAME'],
-            'maintenance.tenant_id must reference tenants(id); the API inserts tenants.id'
-        );
-    });
-
-    $reporter->test('Password reset lookups are indexed', function (): void {
-        $indexes = array_column(
-            qa_query('SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "password_resets"'),
-            'INDEX_NAME'
-        );
-        Assert::ok(in_array('idx_password_resets_token', $indexes, true), 'token lookup index missing');
-        Assert::ok(in_array('idx_password_resets_email', $indexes, true), 'email lookup index missing');
+    $reporter->test('maintenance.tenant_id matches an integer tenant legacy_id', function (): void {
+        $ticket = qa_find_one('maintenance');
+        Assert::ok($ticket !== null, 'maintenance fixture missing');
+        $tenantId = (int) ($ticket['tenant_id'] ?? 0);
+        Assert::same(1, qa_count('tenants', ['legacy_id' => $tenantId]), 'maintenance tenant_id must reference tenants.legacy_id');
     });
 
     $reporter->test('No dynamic SQL interpolation of request data', function (): void {

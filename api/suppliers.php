@@ -84,7 +84,8 @@ if ($method === 'POST') {
         'entity_id' => $supplierId,
     ]);
 
-    json_out(["message" => "Supplier created."]);
+    json_out(["message" => "Supplier created.", "id" => $supplierId]);
+    exit();
 }
 
 security_json_response(405, ["message" => "Method not allowed."]);

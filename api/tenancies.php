@@ -35,7 +35,7 @@ if ($method === 'GET') {
             $tenantDoc = docToArray($tenantDoc);
         }
 
-        $unitDoc = $unitsCol->findOne(['_id' => $l['unit_id']]);
+        $unitDoc = $unitsCol->findOne(['legacy_id' => (int) ($l['unit_id'] ?? 0)]);
         if ($unitDoc) {
             $unitDoc = docToArray($unitDoc);
         }
@@ -68,13 +68,18 @@ if ($method === 'POST') {
 
     // Tenancy lifecycle actions
     if (in_array($action, ['move_in', 'notice', 'cancel_notice', 'end', 'renew'], true)) {
-        $tenancyId = strToObjectId($data->id ?? '');
+        $tenancyId = to_legacy_id($data->id ?? null);
         if (!$tenancyId) {
             security_json_response(400, ["message" => "A valid tenancy id is required."]);
         }
 
         $leasesCol = getCollection('leases');
-        $lease = $leasesCol->findOne(['_id' => $tenancyId]);
+        $lease = $leasesCol->findOne([
+            '$or' => [
+                ['legacy_id' => $tenancyId],
+                ['tenant_id' => $tenancyId],
+            ],
+        ], ['sort' => ['version' => -1]]);
         if (!$lease) {
             security_json_response(404, ["message" => "Tenancy/lease not found."]);
         }
@@ -114,8 +119,8 @@ if ($method === 'POST') {
             $updateSet['termination_reason'] = $reason;
             $updateSet['terminated_at'] = new DateTime();
         } elseif ($action === 'renew') {
-            $newEndDate = trim((string) ($data->new_end_date ?? ''));
-            $newRent = filter_var($data->new_rent ?? null, FILTER_VALIDATE_FLOAT);
+            $newEndDate = trim((string) ($data->new_end_date ?? $data->end_date ?? ''));
+            $newRent = filter_var($data->new_rent ?? $data->monthly_rent ?? null, FILTER_VALIDATE_FLOAT);
             if ($newEndDate === '' || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $newEndDate)) {
                 security_json_response(400, ["message" => "A valid renewal end date is required."]);
             }
@@ -130,9 +135,33 @@ if ($method === 'POST') {
         $updateSet['updated_at'] = new DateTime();
 
         $leasesCol->updateOne(
-            ['_id' => $tenancyId],
+            ['legacy_id' => $tenancyId],
             ['$set' => $updateSet]
         );
+
+        $tenantId = (int) ($lease['tenant_id'] ?? 0);
+        $unitId = (int) ($lease['unit_id'] ?? 0);
+        if ($action === 'move_in') {
+            $tenantsCol->updateOne(['legacy_id' => $tenantId], ['$set' => ['status' => 'active', 'move_in_date' => $updateSet['move_in_date'], 'updated_at' => new DateTime()]]);
+            $unitsCol->updateOne(['legacy_id' => $unitId], ['$set' => ['status' => 'Occupied', 'updated_at' => new DateTime()]]);
+        } elseif ($action === 'notice') {
+            $tenantsCol->updateOne(['legacy_id' => $tenantId], ['$set' => ['status' => 'notice', 'updated_at' => new DateTime()]]);
+        } elseif ($action === 'cancel_notice') {
+            $tenantsCol->updateOne(['legacy_id' => $tenantId], ['$set' => ['status' => 'active', 'updated_at' => new DateTime()]]);
+        } elseif ($action === 'renew') {
+            lease_create_draft_mongo(
+                $tenantId,
+                $unitId,
+                (string) ($lease['start_date'] ?? date('Y-m-d')),
+                (string) ($updateSet['termination_date'] ?? date('Y-m-d')),
+                (float) ($updateSet['monthly_rent'] ?? 0),
+                (float) ($lease['deposit_required'] ?? 0),
+                (int) $user->user_id
+            );
+        } elseif ($action === 'end') {
+            $tenantsCol->updateOne(['legacy_id' => $tenantId], ['$set' => ['status' => 'ended', 'move_out_date' => $updateSet['move_out_date'], 'terminated_at' => $updateSet['terminated_at'], 'termination_reason' => $updateSet['termination_reason'], 'updated_at' => new DateTime()]]);
+            $unitsCol->updateOne(['legacy_id' => $unitId], ['$set' => ['status' => 'Vacant', 'updated_at' => new DateTime()]]);
+        }
 
         audit_log((int) $user->user_id, 'tenancy.' . $action, [
             'entity_type' => 'lease',
@@ -140,7 +169,7 @@ if ($method === 'POST') {
             'meta' => ['action' => $action, 'update' => $updateSet],
         ]);
 
-        security_json_response(200, ["message" => "Tenancy action completed."]);
+        security_json_response($action === 'renew' ? 201 : 200, ["message" => "Tenancy action completed.", "id" => $tenantId]);
     }
 
     security_json_response(400, ["message" => "Invalid action."]);

@@ -4,6 +4,7 @@ require_once __DIR__ . '/../../config/mailer.php';
 require_once __DIR__ . '/../../config/security.php';
 require_once __DIR__ . '/../../config/audit.php';
 require_once __DIR__ . '/../../config/rent.php';
+require_once __DIR__ . '/../../config/leases.php';
 
 $expected = getenv('CRON_SECRET');
 if ($expected === false || strlen($expected) < 16) {

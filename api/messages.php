@@ -76,7 +76,12 @@ if ($method === 'GET') {
     if ($isTenant) {
         // The tenant's own thread: find the tenant linked to this user account.
         $tenantsCol = getCollection('tenants');
-        $t = $tenantsCol->findOne(['user_id' => (string) $user->user_id]);
+        $t = $tenantsCol->findOne([
+            '$or' => [
+                ['user_id' => (int) $user->user_id],
+                ['user_id' => (string) $user->user_id],
+            ],
+        ]);
         if ($t) {
             $t = docToArray($t);
             $tenantId = (int) ($t['legacy_id'] ?? 0);
@@ -143,7 +148,12 @@ if ($method === 'POST') {
     // Authorize the sender, the thread and the receiver together.
     if ($isTenant) {
         $tenantsCol = getCollection('tenants');
-        $t = $tenantsCol->findOne(['user_id' => (string) $user->user_id]);
+        $t = $tenantsCol->findOne([
+            '$or' => [
+                ['user_id' => (int) $user->user_id],
+                ['user_id' => (string) $user->user_id],
+            ],
+        ]);
         if (!$t || (int) $t['legacy_id'] !== $dataTenantId) {
             security_json_response(403, ["message" => "Unauthorized."]);
         }
