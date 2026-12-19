@@ -36,6 +36,7 @@ function qa_functional_tokens(int $port): array
         'landlord.expired' => 'landlord.expired@qa.local',
         'tenant.self' => 'tenant.self@qa.local',
         'finance' => 'finance@qa.local',
+        'administrator' => 'administrator@qa.local',
     ] as $key => $email) {
         $tokens[$key] = qa_token($port, $email);
     }
@@ -1703,6 +1704,21 @@ function run_functional(Reporter $reporter, int $port): void
     // -----------------------------------------------------------------------
     $reporter->section('Functional — admin');
 
+    $reporter->test('Login returns a distinct dashboard key for each staff role', function () use ($port): void {
+        foreach ([
+            'superadmin@qa.local' => 'control_center',
+            'administrator@qa.local' => 'administrator',
+            'landlord.a@qa.local' => 'property_manager',
+            'finance@qa.local' => 'finance',
+            'maintenance@qa.local' => 'maintenance',
+        ] as $email => $dashboardKey) {
+            $response = qa_login($port, $email);
+            Assert::status(200, $response);
+            $body = qa_functional_json($response, 'login dashboard for ' . $email);
+            Assert::same($dashboardKey, $body['user']['dashboard_key'] ?? null);
+        }
+    });
+
     $reporter->test('Admin stats are superadmin-only and accurate', function () use ($port): void {
         $response = qa_functional_request($port, 'GET', '/api/admin/stats.php', 'superadmin');
         Assert::status(200, $response);
@@ -1724,6 +1740,135 @@ function run_functional(Reporter $reporter, int $port): void
 
         $denied = qa_functional_request($port, 'GET', '/api/admin/stats.php', 'landlord.a');
         Assert::status(403, $denied);
+    });
+
+    $reporter->test('Staff management preserves role hierarchy and returns safe staff data', function () use ($port): void {
+        $suffix = qa_unique_suffix();
+        $email = 'staff.created.' . $suffix . '@qa.local';
+        $superAdminEmail = 'staff.superadmin.' . $suffix . '@qa.local';
+        $managerEmail = 'staff.manager.denied.' . $suffix . '@qa.local';
+
+        try {
+            $created = qa_functional_request($port, 'POST', '/api/staff.php', 'administrator', [
+                'json' => [
+                    'full_name' => 'Created Property Manager',
+                    'email' => $email,
+                    'password' => QA_PASSWORD,
+                    'staff_role' => 'property_manager',
+                ],
+            ]);
+            Assert::status(201, $created);
+
+            $createdUser = qa_find_one('users', ['email' => $email]);
+            Assert::same('landlord', $createdUser['role'] ?? null);
+            Assert::same('property_manager', $createdUser['staff_role'] ?? null);
+            Assert::same('staff', $createdUser['account_type'] ?? null);
+            $createdUserId = (int) $createdUser['legacy_id'];
+
+            $profileToken = qa_token($port, $email, QA_PASSWORD);
+            $profile = qa_auth_request('GET', $port, '/api/auth/profile.php', $profileToken);
+            Assert::status(200, $profile);
+            $profileBody = qa_functional_json($profile);
+            Assert::same($email, $profileBody['profile']['email'] ?? null);
+            Assert::same('property_manager', $profileBody['profile']['role'] ?? null);
+            foreach (['password_hash', 'token_version', 'mfa_secret', 'mfa_recovery_codes'] as $sensitiveField) {
+                Assert::ok(!array_key_exists($sensitiveField, $profileBody['profile'] ?? []), "profile leaked {$sensitiveField}");
+            }
+
+            $profileUpdated = qa_auth_request('PATCH', $port, '/api/auth/profile.php', $profileToken, [
+                'json' => ['full_name' => '<b>Updated QA Staff</b>', 'phone' => '+27123456789'],
+            ]);
+            Assert::status(200, $profileUpdated);
+            $updatedProfile = qa_auth_request('GET', $port, '/api/auth/profile.php', $profileToken);
+            Assert::status(200, $updatedProfile);
+            $updatedProfileBody = qa_functional_json($updatedProfile)['profile'] ?? [];
+            Assert::same('Updated QA Staff', $updatedProfileBody['full_name'] ?? null);
+            Assert::same('+27123456789', $updatedProfileBody['phone'] ?? null);
+
+            $profileRoleChange = qa_auth_request('PATCH', $port, '/api/auth/profile.php', $profileToken, [
+                'json' => ['staff_role' => 'administrator'],
+            ]);
+            Assert::status(400, $profileRoleChange);
+
+            $tenantProfile = qa_functional_request($port, 'GET', '/api/auth/profile.php', 'tenant.a');
+            Assert::status(403, $tenantProfile);
+
+            $listed = qa_functional_request($port, 'GET', '/api/staff.php', 'administrator');
+            Assert::status(200, $listed);
+            $staffRows = qa_functional_json($listed);
+            Assert::ok(count($staffRows) > 0, 'staff list should not be empty');
+            foreach ($staffRows as $staffRow) {
+                Assert::ok(($staffRow['account_type'] ?? '') === 'staff', 'staff list included a tenant');
+                foreach (['password_hash', 'mfa_secret', 'mfa_recovery_codes', 'token_version'] as $sensitiveField) {
+                    Assert::ok(!array_key_exists($sensitiveField, $staffRow), "staff list leaked {$sensitiveField}");
+                }
+            }
+
+            $duplicateEmail = qa_functional_request($port, 'PATCH', '/api/staff.php', 'administrator', [
+                'json' => [
+                    'id' => $createdUserId,
+                    'email' => 'administrator@qa.local',
+                ],
+            ]);
+            Assert::status(409, $duplicateEmail);
+
+            $newPassword = 'NewTemp!2026';
+            $passwordReset = qa_functional_request($port, 'PATCH', '/api/staff.php', 'administrator', [
+                'json' => [
+                    'id' => $createdUserId,
+                    'password' => $newPassword,
+                ],
+            ]);
+            Assert::status(200, $passwordReset);
+            $oldToken = qa_auth_request('GET', $port, '/api/auth/profile.php', $profileToken);
+            Assert::status(401, $oldToken);
+            Assert::status(401, qa_login($port, $email, QA_PASSWORD));
+            $newLogin = qa_login($port, $email, $newPassword);
+            Assert::status(200, $newLogin);
+
+            $createSuperAdmin = qa_functional_request($port, 'POST', '/api/staff.php', 'administrator', [
+                'json' => [
+                    'full_name' => 'Unauthorized Super Administrator',
+                    'email' => $superAdminEmail,
+                    'password' => QA_PASSWORD,
+                    'staff_role' => 'super_administrator',
+                ],
+            ]);
+            Assert::status(403, $createSuperAdmin);
+
+            $promote = qa_functional_request($port, 'PATCH', '/api/staff.php', 'administrator', [
+                'json' => [
+                    'id' => $createdUserId,
+                    'staffRole' => 'super_administrator',
+                ],
+            ]);
+            Assert::status(403, $promote);
+
+            $manageSuperAdmin = qa_functional_request($port, 'PATCH', '/api/staff.php', 'administrator', [
+                'json' => ['id' => 1, 'staffRole' => 'property_manager'],
+            ]);
+            Assert::status(403, $manageSuperAdmin);
+
+            $managerCreate = qa_functional_request($port, 'POST', '/api/staff.php', 'landlord.a', [
+                'json' => [
+                    'full_name' => 'Unauthorized Staff Member',
+                    'email' => $managerEmail,
+                    'password' => QA_PASSWORD,
+                    'staff_role' => 'property_manager',
+                ],
+            ]);
+            Assert::status(403, $managerCreate);
+        } finally {
+            foreach ([$email, $superAdminEmail, $managerEmail] as $cleanupEmail) {
+                $row = qa_find_one('users', ['email' => $cleanupEmail]);
+                if ($row !== null) {
+                    $userId = (int) ($row['legacy_id'] ?? 0);
+                    qa_delete('user_sessions', ['user_id' => $userId]);
+                    qa_delete('users', ['legacy_id' => $userId]);
+                    qa_delete('audit_logs', ['entity_type' => 'user', 'entity_id' => $userId]);
+                }
+            }
+        }
     });
 
     $reporter->test('Superadmin can create landlords but weak or duplicate input is rejected', function () use ($port): void {

@@ -88,7 +88,13 @@ See `.env.example` for all available configuration options.
 ### Admin
 - `GET /api/staff.php` - List staff accounts (requires `staff.view`)
 - `POST /api/staff.php` - Create a staff account with an approved `staff_role` (requires `staff.manage`)
-- `PATCH /api/staff.php` - Change a staff role or active state (requires `staff.manage`)
+- `PATCH /api/staff.php` - Edit staff name, email or phone; change role/status; or reset another staff member's password (requires `staff.manage`; password/role/status changes revoke sessions)
+- `GET /api/auth/profile.php` - Read the signed-in staff member's safe profile
+- `PATCH /api/auth/profile.php` - Edit the signed-in staff member's name and phone; email changes remain administrator-managed
+- `POST /api/auth/change_password.php` - Change the signed-in user's password using the current password
+- `POST /api/auth/forgot_password.php` and `/api/auth/reset_password.php` - Request and complete a one-time email reset
+- `POST /api/control_center/accounts.php` with `action: trigger_password_reset` - Super Administrator sends a reset link to a selected account
+- `php scripts/bootstrap_staff_accounts.php --plan|--apply` - Safely provision the initial Super Administrator, Administrator and Property Manager from environment-supplied names/emails/passwords
 - `POST /api/admin/create_landlord.php` - **Retired/legacy**; kept only for historical compatibility
 - `POST /api/admin/toggle_sub.php` - **Dormant**; the subscription gate has been removed
 - `GET /api/admin/stats.php` - System stats (Super Administrator only)
@@ -101,8 +107,11 @@ The approved model is eight staff roles plus tenant:
 
 Legacy `users.role` values are mapped to the approved roles by
 `config/permissions.php`. See `docs/PERMISSIONS.md` for the capability matrix and
-migration notes. The public marketplace, landlord/agency self-registration and
-paywall are frozen and must not be extended.
+migration notes. Login payloads include a role-specific `dashboard_key`; the
+frontend is responsible for routing each key to its distinct dashboard. Only a
+Super Administrator can manage the Super Administrator tier. The public
+marketplace, landlord/agency self-registration and paywall are frozen and must
+not be extended.
 
 ## Security
 

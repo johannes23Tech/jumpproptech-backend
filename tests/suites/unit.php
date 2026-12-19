@@ -12,6 +12,8 @@ require_once QA_ROOT . '/config/db.php';
 require_once QA_ROOT . '/config/security.php';
 require_once QA_ROOT . '/config/audit.php';
 require_once QA_ROOT . '/config/mfa.php';
+require_once QA_ROOT . '/config/sessions.php';
+require_once QA_ROOT . '/config/permissions.php';
 
 use Firebase\JWT\JWT;
 use Firebase\JWT\Key;
@@ -94,6 +96,54 @@ function run_unit(Reporter $reporter): void
         Assert::false(password_verify('wrong', $hash));
         Assert::false(security_password_needs_rehash($hash));
         Assert::true(security_password_needs_rehash(password_hash('QaTest!2026', PASSWORD_BCRYPT, ['cost' => 10])));
+    });
+
+    $reporter->section('Unit — role authority and dashboards');
+
+    $reporter->test('staff roles keep distinct permissions and dashboard keys', function (): void {
+        $superAdmin = ['role' => 'superadmin', 'account_type' => 'staff'];
+        $administrator = [
+            'role' => 'landlord',
+            'staff_role' => 'administrator',
+            'account_type' => 'staff',
+        ];
+        $propertyManager = [
+            'role' => 'landlord',
+            'staff_role' => 'property_manager',
+            'account_type' => 'staff',
+        ];
+
+        Assert::true(permission_can($superAdmin, 'staff.manage'));
+        Assert::true(permission_can($administrator, 'staff.manage'));
+        Assert::false(permission_can($administrator, 'system.unrestricted'));
+        Assert::false(permission_can($propertyManager, 'staff.manage'));
+        Assert::false(permission_can($propertyManager, 'payments.record_cash'));
+        Assert::true(permission_can($propertyManager, 'units.manage'));
+
+        Assert::same('control_center', permission_dashboard_key_for_user($superAdmin));
+        Assert::same('administrator', permission_dashboard_key_for_user($administrator));
+        Assert::same('property_manager', permission_dashboard_key_for_user($propertyManager));
+        Assert::same('landlord', permission_legacy_role_for_staff('administrator'));
+        Assert::same('landlord', permission_legacy_role_for_staff('property_manager'));
+
+        Assert::same('control_center', permission_user_payload([
+            'id' => 1,
+            'role' => 'superadmin',
+            'account_type' => 'staff',
+        ])['dashboard_key']);
+    });
+
+    $reporter->test('tenant account type overrides an accidentally assigned staff role', function (): void {
+        $tenant = [
+            'role' => 'tenant',
+            'staff_role' => 'super_administrator',
+            'account_type' => 'tenant',
+        ];
+
+        Assert::same('tenant', permission_role_for_user($tenant));
+        Assert::false(permission_is_staff($tenant));
+        Assert::same('tenant', permission_dashboard_key_for_user($tenant));
+        Assert::same([], permission_user_payload($tenant)['permissions']);
     });
 
     $reporter->section('Unit — IP handling');
@@ -293,6 +343,15 @@ function run_unit(Reporter $reporter): void
         Assert::false(mfa_consume_totp_step(14, 199), 'older step must be rejected');
         Assert::true(mfa_consume_totp_step(14, 201));
         qa_update('users', ['legacy_id' => 14], ['mfa_last_step' => null]);
+    });
+
+    $reporter->section('Unit — sessions');
+
+    $reporter->test('Session timestamps use Unix seconds, not milliseconds', function (): void {
+        $issuedAt = 1797693772;
+        $issued = session_timestamp_datetime($issuedAt);
+        Assert::same($issuedAt, $issued->getTimestamp());
+        Assert::ok($issued->format('U') === (string) $issuedAt, 'session issued_at was not converted correctly');
     });
 
     $reporter->section('Unit — JWT');

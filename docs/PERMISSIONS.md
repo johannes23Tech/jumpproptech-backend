@@ -26,6 +26,25 @@ This matrix is the server-side contract. Hiding a button is not authorization. E
 | `reception_support` | Reception / Support |
 | `auditor` | Auditor (read-only) |
 
+## Role-specific dashboard keys
+
+Login responses include `dashboard_key` so the frontend can select the role's
+home experience without treating all staff as one dashboard. These are stable
+keys, not backend URLs; the frontend must route/render the corresponding
+dashboard.
+
+| Role | Dashboard key | Primary focus |
+| --- | --- | --- |
+| `super_administrator` | `control_center` | System oversight, accounts, security and audit |
+| `administrator` | `administrator` | Operational administration and portfolio oversight |
+| `property_manager` | `property_manager` | Properties, units, tenants and day-to-day operations |
+| `finance_accountant` | `finance` | Collections, reconciliation and finance |
+| `maintenance_manager` | `maintenance` | Work orders, assignment and maintenance |
+| `maintenance_technician` | `maintenance` | Assigned maintenance work |
+| `reception_support` | `operations` | Applications, tenant support and operations |
+| `auditor` | `audit` | Read-only reporting and audit |
+| `tenant` | `tenant` | Own tenancy and tenant services |
+
 ## Capability matrix
 
 Legend: **M** = manage, **V** = view, **A** = assigned/limited, — = no access.
@@ -65,6 +84,31 @@ The database still contains legacy `users.role` values. `permission_role_for_use
 | `tenant` | tenant (no staff permissions) |
 
 New staff accounts are created through `POST /api/staff.php` with an explicit `staff_role`. The legacy `role` column is written only for compatibility and must never be used for new authorization decisions.
+
+Administrators may manage ordinary staff accounts but cannot create, promote,
+modify or deactivate a Super Administrator. Only a Super Administrator can
+manage that highest-privilege tier.
+
+## Profile and password lifecycle
+
+`GET/PATCH /api/auth/profile.php` is the authenticated staff self-service
+profile API. It exposes only safe identity fields and permits updating name and
+phone; staff email changes are administrator-managed. Tenant profile data
+continues to use `/api/tenant_profile.php`.
+
+Use `/api/auth/change_password.php` for a signed-in user's password change
+(requires the current password and refreshes the current session while
+invalidating other sessions). `/api/auth/forgot_password.php` and
+`/api/auth/reset_password.php` provide single-use, expiring email resets.
+Administrators can update another staff member's name/email/phone or issue a
+temporary password through `PATCH /api/staff.php`; email collisions are
+rejected and password, email, role or status changes revoke the target's
+sessions. Super Administrators can also trigger an emailed reset link through
+`POST /api/control_center/accounts.php`.
+
+The current password policy is 8–12 characters, with uppercase, lowercase,
+number and symbol requirements. Profile edits do not change role, account
+status or password; those actions use their dedicated authorized workflows.
 
 ## Rules
 
@@ -139,6 +183,24 @@ Property managers and auditors have read-only `payments.view`/`arrears.view`. Fi
 7. Create real staff accounts through `POST /api/staff.php`.
 8. Keep `subscription_status` dormant. It no longer gates access.
 9. Do not re-enable the public marketplace, landlord sign-up or subscription paywall.
+
+For the initial Super Administrator, Administrator and Property Manager
+accounts, use `scripts/bootstrap_staff_accounts.php`. It requires role-specific
+name, email and password environment variables and an explicit confirmation.
+Run `--plan` first; `--apply` creates missing accounts only, refuses email/role
+conflicts, does not reset existing passwords, and never prints credentials.
+Do not put real passwords in source control or committed `.env` files.
+
+Use these prefixes with `_NAME`, `_EMAIL` and `_PASSWORD` suffixes:
+
+| Account | Environment prefix |
+| --- | --- |
+| Super Administrator | `JPT_BOOTSTRAP_SUPERADMIN` |
+| Administrator | `JPT_BOOTSTRAP_ADMINISTRATOR` |
+| Property Manager | `JPT_BOOTSTRAP_PROPERTY_MANAGER` |
+
+Set `JPT_BOOTSTRAP_COMPANY_ID` only when these accounts should be associated
+with a verified existing company.
 
 ## Open items
 

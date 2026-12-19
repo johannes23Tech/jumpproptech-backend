@@ -6,6 +6,11 @@ function session_jti_hash(string $jti): string
     return hash('sha256', $jti);
 }
 
+function session_timestamp_datetime(int $timestamp): DateTime
+{
+    return (new DateTime())->setTimestamp($timestamp);
+}
+
 function session_record(array $mint): void
 {
     try {
@@ -27,8 +32,8 @@ function session_record(array $mint): void
                 'jti_hash' => session_jti_hash($jti),
                 'ip' => $ip,
                 'user_agent' => $ua,
-                'issued_at' => new DateTime((int) ($mint['iat'] ?? time()) * 1000),
-                'expires_at' => new DateTime((int) ($mint['exp'] ?? time()) * 1000),
+                'issued_at' => session_timestamp_datetime((int) ($mint['iat'] ?? time())),
+                'expires_at' => session_timestamp_datetime((int) ($mint['exp'] ?? time())),
                 'last_seen_at' => new DateTime(),
             ]],
             ['upsert' => true]

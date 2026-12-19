@@ -77,6 +77,7 @@ $routeMap = [
     'auth/otp-login'       => 'auth/otp_login.php',
     'auth/forgot-password' => 'auth/forgot_password.php',
     'auth/change-password' => 'auth/change_password.php',
+    'auth/profile'         => 'auth/profile.php',
 
     // Properties
     'properties'  => 'properties.php',

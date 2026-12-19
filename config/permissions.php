@@ -39,6 +39,18 @@ const JPT_STAFF_ROLE_LABELS = [
     'tenant' => 'Tenant',
 ];
 
+const JPT_ROLE_DASHBOARD_KEYS = [
+    'super_administrator' => 'control_center',
+    'administrator' => 'administrator',
+    'property_manager' => 'property_manager',
+    'finance_accountant' => 'finance',
+    'maintenance_manager' => 'maintenance',
+    'maintenance_technician' => 'maintenance',
+    'reception_support' => 'operations',
+    'auditor' => 'audit',
+    'tenant' => 'tenant',
+];
+
 // Legacy users.role -> approved staff role.
 const JPT_LEGACY_STAFF_ROLE_MAP = [
     'superadmin' => 'super_administrator',
@@ -137,17 +149,23 @@ const JPT_ROLE_PERMISSIONS = [
  */
 function permission_role_for_user(array $user): string
 {
+    if (($user['account_type'] ?? '') === 'tenant' || ($user['role'] ?? '') === 'tenant') {
+        return 'tenant';
+    }
+
     $staffRole = isset($user['staff_role']) ? (string) $user['staff_role'] : '';
     if ($staffRole !== '' && in_array($staffRole, JPT_STAFF_ROLES, true)) {
         return $staffRole;
     }
 
     $legacy = isset($user['role']) ? (string) $user['role'] : '';
-    if ($legacy === 'tenant') {
-        return 'tenant';
-    }
-
     return JPT_LEGACY_STAFF_ROLE_MAP[$legacy] ?? 'unknown';
+}
+
+function permission_dashboard_key_for_user(array $user): string
+{
+    $role = permission_role_for_user($user);
+    return JPT_ROLE_DASHBOARD_KEYS[$role] ?? 'unassigned';
 }
 
 /**
@@ -254,6 +272,7 @@ function permission_user_payload(array $user): array
         'role' => $role,
         'staff_role' => $isStaff ? $role : null,
         'account_type' => $isStaff ? 'staff' : 'tenant',
+        'dashboard_key' => permission_dashboard_key_for_user($user),
         'permissions' => $granted === ['*'] ? ['*'] : array_values($granted),
     ];
 }

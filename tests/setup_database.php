@@ -90,6 +90,7 @@ try {
         [13, 'QA Reset User', 'reset.user@qa.local', 'landlord', null, 'staff', 'active'],
         [14, 'QA Extra Landlord', 'extra.landlord@qa.local', 'landlord', null, 'staff', 'active'],
         [15, 'QA Finance', 'finance@qa.local', 'landlord', 'finance_accountant', 'staff', 'active'],
+        [16, 'QA Administrator', 'administrator@qa.local', 'landlord', 'administrator', 'staff', 'active'],
     ];
 
     $userDocs = [];

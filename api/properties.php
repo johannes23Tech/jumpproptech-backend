@@ -23,14 +23,13 @@ $method = $_SERVER['REQUEST_METHOD'];
 if ($method === 'GET') {
     $includeArchived = isset($_GET['include_archived']) && (string) $_GET['include_archived'] === '1';
 
-    $propertiesCol = getCollection('properties');
-    $unitsCol = getCollection('units');
-
     $filter = [];
     if (!$includeArchived) {
         $filter['archived_at'] = null;
     }
 
+    $propertiesCol = getCollection('properties');
+    $unitsCol = getCollection('units');
     $cursor = $propertiesCol->find($filter, ['sort' => ['created_at' => -1]]);
     $properties = [];
     $unitCounts = [];
