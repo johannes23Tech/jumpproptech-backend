@@ -278,6 +278,13 @@ if ($method === 'POST') {
     $recordPeriodKey = substr((string) ($record['month_for'] ?? ''), 0, 7);
     $recordPeriodState = stateFor($recordPeriodKey, $record);
 
+    if ($action === 'submit_eft' && !rent_eft_period_allowed($recordPeriodKey)) {
+        security_json_response(403, [
+            'error' => 'EFT_PERIOD_NOT_ALLOWED',
+            'message' => 'EFT proof can be submitted only for the current or previous billing month.',
+        ]);
+    }
+
     if ($recordPeriodState === PERIOD_HIDDEN) {
         security_json_response(404, ['message' => 'Billing period not found.']);
     }
@@ -288,7 +295,9 @@ if ($method === 'POST') {
             'availableOn' => startOfPeriod($recordPeriodKey)->format('Y-m-d'),
         ]);
     }
-    if ($recordPeriodState === PERIOD_PAST_RESTRICTED) {
+    $previousMonthEft = rent_eft_period_allowed($recordPeriodKey)
+        && in_array($action, ['submit_eft', 'verify_eft', 'reject_eft'], true);
+    if ($recordPeriodState === PERIOD_PAST_RESTRICTED && !$previousMonthEft) {
         security_json_response(402, [
             'error' => 'PAYMENT_REQUIRED',
             'message' => 'Service actions are blocked for this period. Only receipts remain viewable.',

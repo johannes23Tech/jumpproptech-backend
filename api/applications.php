@@ -17,9 +17,11 @@ $applicationsCol = getCollection('tenant_applications');
 $unitsCol = getCollection('units');
 $propertiesCol = getCollection('properties');
 $usersCol = getCollection('users');
+$applicationDocumentsCol = getCollection('application_documents');
 
 if ($method === 'GET') {
     permission_require($actor, 'applications.view');
+    $canReviewApplications = permission_can($actor, 'applications.review');
 
     $cursor = $applicationsCol->find([], ['sort' => ['created_at' => -1]]);
     $applications = [];
@@ -30,7 +32,7 @@ if ($method === 'GET') {
         $unitNumber = '';
         $propertyName = '';
         if (isset($a['unit_id'])) {
-            $unitDoc = $unitsCol->findOne(['_id' => $a['unit_id']]);
+            $unitDoc = $unitsCol->findOne(['legacy_id' => (int) $a['unit_id']]);
             if ($unitDoc) {
                 $unitDoc = docToArray($unitDoc);
                 $unitNumber = $unitDoc['unit_number'] ?? '';
@@ -44,6 +46,21 @@ if ($method === 'GET') {
 
         $a['unit_number'] = $unitNumber;
         $a['property_name'] = $propertyName;
+        if ($canReviewApplications) {
+            $a['documents'] = [];
+            foreach ($applicationDocumentsCol->find(
+                ['application_id' => (int) ($a['legacy_id'] ?? 0)],
+                ['sort' => ['created_at' => 1, 'legacy_id' => 1]]
+            ) as $document) {
+                $document = docToArray($document);
+                $a['documents'][] = [
+                    'id' => (int) ($document['legacy_id'] ?? 0),
+                    'type' => $document['document_type'] ?? '',
+                    'url' => $document['file_url'] ?? '',
+                    'created_at' => normalize_bson($document['created_at'] ?? null),
+                ];
+            }
+        }
         $applications[] = $a;
     }
 

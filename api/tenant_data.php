@@ -65,6 +65,9 @@ if ($method === 'GET') {
         $row['unit_number'] = $tenant['unit_number'];
         $row['property_name'] = $tenant['property_name'];
         $row['effective_status'] = rent_effective_status($row);
+        $row['eft_upload_allowed'] = rent_eft_period_allowed(
+            substr((string) ($row['month_for'] ?? ''), 0, 7)
+        );
 
         // Attach the tenant-visible payment state and proof metadata. Staff
         // ids and internal verification notes are never exposed.

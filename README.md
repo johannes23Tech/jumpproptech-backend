@@ -82,7 +82,8 @@ See `.env.example` for all available configuration options.
 
 ### FAQ Assistant
 - `GET /api/faq_bot.php` - Get suggested FAQ questions (requires authentication)
-- `POST /api/faq_bot.php` - Get a rule-based FAQ answer; send JSON such as `{"question":"How do I report maintenance?"}` (requires authentication)
+- `POST /api/faq_bot.php` - Get an FAQ answer or queue an unanswered question for staff assistance (requires authentication)
+- `GET /api/faq_bot.php?view=assistance_queue` - List pending FAQ assistance requests (requires `messages.view`)
 
 ### Admin
 - `GET /api/staff.php` - List staff accounts (requires `staff.view`)

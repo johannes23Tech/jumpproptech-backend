@@ -154,6 +154,10 @@ function db_create_indexes(): array
             [['action' => 1], [], 'audit_logs_action'],
             [['entity_type' => 1], [], 'audit_logs_entity_type'],
         ],
+        'faq_assistance_requests' => [
+            [['status' => 1, 'created_at' => 1], [], 'faq_assistance_status_created'],
+            [['user_id' => 1, 'created_at' => -1], [], 'faq_assistance_user_created'],
+        ],
         'rate_limits' => [
             [['bucket' => 1, 'identifier' => 1], [], 'rate_limits_bucket_identifier'],
             [['locked_until' => 1], [], 'rate_limits_locked_until'],

@@ -9,8 +9,18 @@
 
 require_once __DIR__ . '/security.php';
 require_once __DIR__ . '/db.php';
+require_once __DIR__ . '/billing_period.php';
 
 const RENT_UNPAID_STATUSES = ['Pending', 'Overdue', 'Submitted', 'PendingVerification', 'Rejected', 'Reversed'];
+
+/**
+ * EFT proof may be submitted only for the current or immediately previous month.
+ */
+function rent_eft_period_allowed(string $periodKey, ?DateTimeImmutable $now = null): bool
+{
+    $currentKey = currentPeriodKey($now);
+    return $periodKey === $currentKey || $periodKey === addMonths($currentKey, -1);
+}
 
 /**
  * The due date for a rent obligation.

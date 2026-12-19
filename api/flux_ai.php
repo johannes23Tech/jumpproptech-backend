@@ -8,6 +8,7 @@ require_once __DIR__ . '/../config/security.php';
 require_once __DIR__ . '/../config/audit.php';
 require_once __DIR__ . '/../config/permissions.php';
 require_once __DIR__ . '/../config/flux_ai.php';
+require_once __DIR__ . '/../config/faq.php';
 require_once __DIR__ . '/../middleware/check_role.php';
 
 $user = authenticate();
@@ -315,20 +316,61 @@ if ($action === 'chat') {
         );
     }
 
+    $faqAnswer = faq_answer_for_question($message);
+    if ($faqAnswer !== null) {
+        $assistantMessageId = flux_insert_message(
+            (int) $conversationId,
+            $userId,
+            'assistant',
+            $faqAnswer['answer'],
+            ['type' => 'faq', 'faq_id' => $faqAnswer['faq_id']]
+        );
+
+        audit_log($userId, 'flux.faq_answered', [
+            'entity_type' => 'flux_conversation',
+            'entity_id' => (int) $conversationId,
+            'meta' => ['faq_id' => $faqAnswer['faq_id']],
+        ]);
+
+        flux_json(200, [
+            'conversation' => flux_conversation_payload(flux_get_conversation((int) $conversationId, $userId) ?: $conv),
+            'user_message' => ['id' => $userMessageId, 'role' => 'user', 'content' => $message, 'created_at' => date('c')],
+            'assistant_message' => [
+                'id' => $assistantMessageId,
+                'role' => 'assistant',
+                'content' => $faqAnswer['answer'],
+                'created_at' => date('c'),
+                'meta' => ['type' => 'faq', 'faq_id' => $faqAnswer['faq_id']],
+            ],
+            'configured' => flux_ai_is_configured($cfg),
+        ]);
+    }
+
     // Not configured: return clear setup message (do NOT simulate real AI response).
     if (!flux_ai_is_configured($cfg)) {
+        $requestId = faq_queue_assistance($userId, $message);
         $setup = "JUMP FLUX AI is not configured yet.\n\n"
             . "To enable live, data-aware responses, a server administrator must configure the AI provider (FLUX_AI_PROVIDER, FLUX_AI_API_KEY, FLUX_AI_MODEL, and FLUX_AI_BASE_URL/FLUX_AI_API_VERSION if required) in the server environment, then reload the service.\n\n"
-            . "Your conversation is saved. Once configured, I’ll be able to answer using authorized Jump PropTech data within your role permissions.";
+            . "Your question has also been queued for property-team assistance (request {$requestId}).";
 
-        $assistantMessageId = flux_insert_message((int) $conversationId, $userId, 'assistant', $setup, ['type' => 'setup_required']);
+        $assistance = ['status' => 'queued', 'request_id' => $requestId];
+        $assistantMessageId = flux_insert_message((int) $conversationId, $userId, 'assistant', $setup, [
+            'type' => 'setup_required',
+            'assistance' => $assistance,
+        ]);
 
         audit_log($userId, 'flux.chat_unconfigured', ['entity_type' => 'flux_conversation', 'entity_id' => (int) $conversationId]);
 
         flux_json(200, [
             'conversation' => flux_conversation_payload(flux_get_conversation((int) $conversationId, $userId) ?: $conv),
             'user_message' => ['id' => $userMessageId, 'role' => 'user', 'content' => $message, 'created_at' => date('c')],
-            'assistant_message' => ['id' => $assistantMessageId, 'role' => 'assistant', 'content' => $setup, 'created_at' => date('c'), 'meta' => ['type' => 'setup_required']],
+            'assistant_message' => [
+                'id' => $assistantMessageId,
+                'role' => 'assistant',
+                'content' => $setup,
+                'created_at' => date('c'),
+                'meta' => ['type' => 'setup_required', 'assistance' => $assistance],
+            ],
             'configured' => false,
         ]);
     }
@@ -360,12 +402,18 @@ if ($action === 'chat') {
 
     if (!($result['ok'] ?? false)) {
         $errCode = (string) ($result['error'] ?? 'provider_error');
-        $friendly = "I couldn’t complete that request right now because the AI service is unavailable. Please try again in a moment. If the issue continues, an administrator may need to check the AI provider configuration.";
+        $requestId = faq_queue_assistance($userId, $message);
+        $friendly = "I couldn’t complete that request right now because the AI service is unavailable. Your question has been queued for property-team assistance (request {$requestId}).";
         if ($errCode === 'not_configured') {
-            $friendly = "JUMP FLUX AI is not configured yet. A server administrator must configure the AI provider to enable live responses.";
+            $friendly = "JUMP FLUX AI is not configured yet. Your question has been queued for property-team assistance (request {$requestId}).";
         }
 
-        $assistantMessageId = flux_insert_message((int) $conversationId, $userId, 'assistant', $friendly, ['type' => 'error', 'error' => $errCode]);
+        $assistance = ['status' => 'queued', 'request_id' => $requestId];
+        $assistantMessageId = flux_insert_message((int) $conversationId, $userId, 'assistant', $friendly, [
+            'type' => 'error',
+            'error' => $errCode,
+            'assistance' => $assistance,
+        ]);
 
         flux_log_usage($userId, (int) $conversationId, $cfg, $result, 'error', $errCode);
         audit_log($userId, 'flux.chat_error', ['entity_type' => 'flux_conversation', 'entity_id' => (int) $conversationId, 'outcome' => 'failure', 'meta' => ['error' => $errCode]]);
@@ -376,27 +424,50 @@ if ($action === 'chat') {
         flux_json(200, [
             'conversation' => flux_conversation_payload(flux_get_conversation((int) $conversationId, $userId) ?: $conv),
             'user_message' => ['id' => $userMessageId, 'role' => 'user', 'content' => $message, 'created_at' => date('c')],
-            'assistant_message' => ['id' => $assistantMessageId, 'role' => 'assistant', 'content' => $friendly, 'created_at' => date('c'), 'meta' => ['type' => 'error', 'error' => $errCode]],
+            'assistant_message' => [
+                'id' => $assistantMessageId,
+                'role' => 'assistant',
+                'content' => $friendly,
+                'created_at' => date('c'),
+                'meta' => ['type' => 'error', 'error' => $errCode, 'assistance' => $assistance],
+            ],
             'configured' => true,
             'error' => $errCode,
         ]);
     }
 
     $answer = (string) $result['content'];
-    $assistantMessageId = flux_insert_message((int) $conversationId, $userId, 'assistant', $answer, ['type' => 'answer']);
+    $needsAssistance = flux_is_unanswered_like($answer);
+    $assistance = null;
+    if ($needsAssistance) {
+        $requestId = faq_queue_assistance($userId, $message);
+        $assistance = ['status' => 'queued', 'request_id' => $requestId];
+        $answer .= "\n\nI could not confidently resolve this. Your question has been queued for property-team assistance (request {$requestId}).";
+    }
+    $assistantMeta = ['type' => $needsAssistance ? 'handoff' : 'answer'];
+    if ($assistance !== null) {
+        $assistantMeta['assistance'] = $assistance;
+    }
+    $assistantMessageId = flux_insert_message((int) $conversationId, $userId, 'assistant', $answer, $assistantMeta);
 
     flux_log_usage($userId, (int) $conversationId, $cfg, $result, 'success', null);
     audit_log($userId, 'flux.chat', ['entity_type' => 'flux_conversation', 'entity_id' => (int) $conversationId, 'meta' => ['provider' => $cfg['provider'], 'model' => $cfg['model']]]);
 
     // "Learn from past mistakes": capture likely-unanswered responses for review.
-    if (flux_is_unanswered_like($answer)) {
+    if ($needsAssistance) {
         flux_capture($userId, (int) $conversationId, $assistantMessageId, $message, $answer, 'unanswered', 'auto_detected_unavailable_or_unanswered');
     }
 
     flux_json(200, [
         'conversation' => flux_conversation_payload(flux_get_conversation((int) $conversationId, $userId) ?: $conv),
         'user_message' => ['id' => $userMessageId, 'role' => 'user', 'content' => $message, 'created_at' => date('c')],
-        'assistant_message' => ['id' => $assistantMessageId, 'role' => 'assistant', 'content' => $answer, 'created_at' => date('c'), 'meta' => ['type' => 'answer']],
+        'assistant_message' => [
+            'id' => $assistantMessageId,
+            'role' => 'assistant',
+            'content' => $answer,
+            'created_at' => date('c'),
+            'meta' => $assistantMeta,
+        ],
         'configured' => true,
     ]);
 }

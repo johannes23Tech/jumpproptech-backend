@@ -590,12 +590,33 @@ function qa_value(string $sql, array $params = [])
 function qa_exec(string $sql, array $params = []): int
 {
     if (stripos($sql, 'INSERT INTO rent_records') !== false) {
-        $docs = [
-            ['legacy_id' => 102, 'tenant_id' => 5, 'unit_id' => 1, 'month_for' => $params[0] ?? date('Y-m-01'), 'due_date' => $params[1] ?? date('Y-m-05'), 'amount' => 5000.0, 'status' => 'Pending'],
-            ['legacy_id' => 103, 'tenant_id' => 6, 'unit_id' => 3, 'month_for' => $params[2] ?? date('Y-m-01'), 'due_date' => $params[3] ?? date('Y-m-05'), 'amount' => 7000.0, 'status' => 'Pending'],
-        ];
+        if (!preg_match('/INSERT\s+INTO\s+rent_records\s*\(([^)]+)\)\s*VALUES\s*(.+)$/is', $sql, $insertMatch)) {
+            return 0;
+        }
+
+        $fields = array_map('trim', explode(',', $insertMatch[1]));
+        preg_match_all('/\(([^()]*)\)/', $insertMatch[2], $rowMatches);
         $count = 0;
-        foreach ($docs as $doc) {
+        $parameterIndex = 0;
+        foreach ($rowMatches[1] as $rowValues) {
+            $values = str_getcsv($rowValues, ',', "'");
+            if (count($values) !== count($fields)) {
+                throw new RuntimeException('Invalid rent_records test fixture insert.');
+            }
+
+            $doc = [];
+            foreach ($fields as $index => $field) {
+                $value = trim($values[$index]);
+                if ($value === '?') {
+                    $value = $params[$parameterIndex++] ?? null;
+                } elseif (strcasecmp($value, 'NULL') === 0) {
+                    $value = null;
+                } elseif (is_numeric($value)) {
+                    $value = strpos($value, '.') !== false ? (float) $value : (int) $value;
+                }
+                $doc[$field === 'id' ? 'legacy_id' : $field] = $value;
+            }
+
             qa_mongo_db()->selectCollection('rent_records')->replaceOne(
                 ['legacy_id' => (int) $doc['legacy_id']],
                 qa_bson_convert($doc),

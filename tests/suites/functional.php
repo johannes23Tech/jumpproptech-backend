@@ -10,6 +10,7 @@ declare(strict_types=1);
 
 require_once QA_ROOT . '/vendor/autoload.php';
 require_once QA_ROOT . '/config/mfa.php';
+require_once QA_ROOT . '/config/billing_period.php';
 
 use Firebase\JWT\JWT;
 
@@ -383,6 +384,7 @@ function run_functional(Reporter $reporter, int $port): void
         $response = qa_functional_request($port, 'GET', '/api/units.php', 'landlord.a');
         Assert::status(200, $response);
         $unitBody = qa_functional_json($response);
+        Assert::ok(isset($unitBody['page'], $unitBody['limit'], $unitBody['total'], $unitBody['units']), 'units pagination response contract is incomplete');
         $ids = qa_functional_ids($unitBody['units'] ?? $unitBody);
         Assert::ok(in_array(1, $ids, true) && in_array(2, $ids, true), 'staff cannot see the company units');
         Assert::ok(in_array(3, $ids, true), 'staff cannot see units from the rest of the portfolio');
@@ -391,7 +393,12 @@ function run_functional(Reporter $reporter, int $port): void
             'json' => ['property_id' => 1, 'unit_number' => 'A3', 'size_dimensions' => '40sqm', 'monthly_rent' => 4500, 'status' => 'Vacant'],
         ]);
         Assert::status(201, $created);
-        Assert::ok((int) (qa_functional_json($created)['id'] ?? 0) > 0, 'unit id missing');
+        $createdId = (int) (qa_functional_json($created)['id'] ?? 0);
+        Assert::ok($createdId > 0, 'unit id missing');
+        $afterCreate = qa_functional_request($port, 'GET', '/api/units.php', 'landlord.a');
+        Assert::status(200, $afterCreate);
+        $listedIds = qa_functional_ids(qa_functional_json($afterCreate)['units'] ?? []);
+        Assert::ok(in_array($createdId, $listedIds, true), 'newly created unit is missing from the list');
 
         $badStatus = qa_functional_request($port, 'POST', '/api/units.php', 'landlord.a', [
             'json' => ['property_id' => 1, 'unit_number' => 'A4', 'size_dimensions' => '40sqm', 'monthly_rent' => 4500, 'status' => 'Haunted'],
@@ -699,6 +706,88 @@ function run_functional(Reporter $reporter, int $port): void
             qa_value('SELECT rejection_reason FROM rent_payments WHERE rent_record_id = 103')
         );
         Assert::same(0, (int) qa_value('SELECT COUNT(*) FROM receipts WHERE rent_record_id = 103'));
+    });
+
+    $reporter->test('EFT submission is limited to current and previous billing months', function () use ($port): void {
+        $current = currentPeriodKey();
+        $previous = addMonths($current, -1) . '-01';
+        $future = addMonths($current, 1) . '-01';
+        $old = addMonths($current, -2) . '-01';
+        $previousRecord = qa_insert('rent_records', [
+            'tenant_id' => 5,
+            'unit_id' => 1,
+            'month_for' => $previous,
+            'due_date' => $previous,
+            'amount' => 5000,
+            'status' => 'Pending',
+        ]);
+        $futureRecord = qa_insert('rent_records', [
+            'tenant_id' => 5,
+            'unit_id' => 1,
+            'month_for' => $future,
+            'due_date' => $future,
+            'amount' => 5000,
+            'status' => 'Pending',
+        ]);
+        $oldRecord = qa_insert('rent_records', [
+            'tenant_id' => 5,
+            'unit_id' => 1,
+            'month_for' => $old,
+            'due_date' => $old,
+            'amount' => 5000,
+            'status' => 'Pending',
+        ]);
+
+        $proofUrl = 'https://res.cloudinary.com/demo/image/upload/proof.pdf';
+        $previousSubmit = qa_functional_request($port, 'POST', '/api/rent.php', 'tenant.a', [
+            'json' => ['action' => 'submit_eft', 'id' => $previousRecord['id'], 'proof_url' => $proofUrl],
+        ]);
+        Assert::status(201, $previousSubmit, 'the immediately previous month must accept EFT proof');
+        $previousVerify = qa_functional_request($port, 'POST', '/api/rent.php', 'finance', [
+            'json' => ['action' => 'verify_eft', 'id' => $previousRecord['id']],
+        ]);
+        Assert::status(200, $previousVerify, 'finance must be able to verify previous-month EFT proof');
+
+        foreach ([$futureRecord['id'], $oldRecord['id']] as $rentId) {
+            $response = qa_functional_request($port, 'POST', '/api/rent.php', 'tenant.a', [
+                'json' => ['action' => 'submit_eft', 'id' => $rentId, 'proof_url' => $proofUrl],
+            ]);
+            Assert::status(403, $response, 'future and older-than-previous periods must reject EFT proof');
+        }
+    });
+
+    $reporter->test('FAQ questions are answered and unresolved questions enter the staff queue', function () use ($port): void {
+        $questions = qa_functional_request($port, 'GET', '/api/faq_bot.php', 'tenant.a');
+        Assert::status(200, $questions);
+        Assert::ok(count(qa_functional_json($questions)['faqs'] ?? []) >= 5, 'FAQ suggestions were not returned');
+
+        $answer = qa_functional_request($port, 'POST', '/api/faq_bot.php', 'tenant.a', [
+            'json' => ['question' => 'How do I pay my rent?'],
+        ]);
+        Assert::status(200, $answer);
+        Assert::same('rent', qa_functional_json($answer)['faq_id'] ?? null);
+
+        $unanswered = qa_functional_request($port, 'POST', '/api/faq_bot.php', 'tenant.a', [
+            'json' => ['question' => 'Can someone explain this unusual lease exception?'],
+        ]);
+        Assert::status(200, $unanswered);
+        $unansweredBody = qa_functional_json($unanswered);
+        Assert::same('queued', $unansweredBody['assistance']['status'] ?? null);
+        $requestId = (int) ($unansweredBody['assistance']['request_id'] ?? 0);
+        Assert::ok($requestId > 0, 'unanswered question was not assigned a queue reference');
+
+        $queue = qa_functional_request($port, 'GET', '/api/faq_bot.php?view=assistance_queue', 'finance');
+        Assert::status(200, $queue);
+        $requests = qa_functional_json($queue)['requests'] ?? [];
+        Assert::ok(
+            in_array($requestId, array_map(static function (array $request): int {
+                return (int) ($request['id'] ?? 0);
+            }, $requests), true),
+            'staff could not retrieve the queued FAQ request'
+        );
+
+        $tenantQueue = qa_functional_request($port, 'GET', '/api/faq_bot.php?view=assistance_queue', 'tenant.a');
+        Assert::status(403, $tenantQueue);
     });
 
     $reporter->test('Reversing a payment keeps the record and voids the receipt without renumbering', function () use ($port): void {
@@ -1329,7 +1418,7 @@ function run_functional(Reporter $reporter, int $port): void
         $newWorks = qa_http('GET', $port, '/api/properties.php', ['headers' => ['Authorization' => 'Bearer ' . $newToken]]);
         Assert::status(200, $newWorks);
 
-        $loginNew = qa_login($port, $email, 'NewQaPass!2026');
+        $loginNew = qa_login($port, $email, 'NewQa1!2026');
         Assert::status(200, $loginNew);
         $loginOld = qa_login($port, $email, QA_PASSWORD);
         Assert::status(401, $loginOld);
@@ -1475,8 +1564,8 @@ function run_functional(Reporter $reporter, int $port): void
         $secret = (string) $GLOBALS['qa_functional_mfa']['secret'];
         $recovery = $GLOBALS['qa_functional_mfa']['recovery'];
 
-        // Clear the step consumed during enrolment so this test starts clean.
-        qa_exec('UPDATE users SET mfa_last_step = NULL WHERE id = 10');
+        // Reset the QA-only account's enrollment step so this test can use a fresh code.
+        qa_update('users', ['legacy_id' => 10], ['mfa_last_step' => null]);
 
         $challenge = qa_login($port, 'mfa.landlord@qa.local');
         Assert::status(200, $challenge);
@@ -1744,9 +1833,32 @@ function run_functional(Reporter $reporter, int $port): void
         $tenantPassword = 'Phase2!A';
         $tenantId = 0;
         $leaseId = 0;
-        $unitId = 2;
+        $propertyId = 0;
+        $unitId = 0;
 
         try {
+            $property = qa_auth_request('POST', $port, '/api/properties.php', $tokens['superadmin'], [
+                'json' => [
+                    'name' => 'QA Phase2 ' . $suffix,
+                    'address' => '2 QA Phase2',
+                    'property_type' => 'House',
+                ],
+            ]);
+            Assert::status(201, $property);
+            $propertyId = (int) (qa_functional_json($property)['id'] ?? 0);
+
+            $unit = qa_auth_request('POST', $port, '/api/units.php', $tokens['superadmin'], [
+                'json' => [
+                    'property_id' => $propertyId,
+                    'unit_number' => 'P2-' . $suffix,
+                    'size_dimensions' => '40sqm',
+                    'monthly_rent' => 5000,
+                    'status' => 'Vacant',
+                ],
+            ]);
+            Assert::status(201, $unit);
+            $unitId = (int) (qa_functional_json($unit)['id'] ?? 0);
+
             $create = qa_auth_request('POST', $port, '/api/tenants.php', $tokens['superadmin'], [
                 'json' => [
                     'unit_id' => $unitId,
@@ -1916,7 +2028,12 @@ function run_functional(Reporter $reporter, int $port): void
                 qa_exec('DELETE FROM tenants WHERE id = ?', [$tenantId]);
             }
             qa_exec('DELETE FROM users WHERE email = ?', [$tenantEmail]);
-            qa_exec("UPDATE units SET status = 'Vacant' WHERE id = ?", [$unitId]);
+            if ($unitId > 0) {
+                qa_exec('DELETE FROM units WHERE id = ?', [$unitId]);
+            }
+            if ($propertyId > 0) {
+                qa_exec('DELETE FROM properties WHERE id = ?', [$propertyId]);
+            }
             qa_reset_rate_limits();
         }
     });
