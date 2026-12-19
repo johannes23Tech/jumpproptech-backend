@@ -405,6 +405,11 @@ function qa_count(string $collection, array $filter = []): int
     return (int) qa_mongo_db()->selectCollection($collection)->countDocuments(qa_bson_convert($filter));
 }
 
+function qa_unique_suffix(): string
+{
+    return bin2hex(random_bytes(6));
+}
+
 /**
  * Insert a document for test setup, providing a unique integer legacy_id when
  * not supplied. Returns the inserted document including `id` and `_id`.
@@ -420,7 +425,21 @@ function qa_insert(string $collection, array $doc): array
         foreach ($highest as $row) {
             $max = max($max, (int) ($row['legacy_id'] ?? 0));
         }
-        $doc['legacy_id'] = $max + 1;
+        $counters = qa_mongo_db()->selectCollection('counters');
+        $counters->updateOne(
+            ['_id' => $collection],
+            ['$max' => ['seq' => $max]],
+            ['upsert' => true]
+        );
+        $counter = $counters->findOneAndUpdate(
+            ['_id' => $collection],
+            ['$inc' => ['seq' => 1]],
+            ['returnDocument' => MongoDB\Operation\FindOneAndUpdate::RETURN_DOCUMENT_AFTER]
+        );
+        if ($counter === null || !isset($counter['seq'])) {
+            throw new RuntimeException('Could not allocate a QA legacy_id for ' . $collection . '.');
+        }
+        $doc['legacy_id'] = (int) $counter['seq'];
     }
     $doc = qa_bson_convert($doc);
     $result = $col->insertOne($doc);

@@ -177,8 +177,7 @@ if ($method === 'POST') {
     }
 
     $myId = (int) $user->user_id;
-    $messagesCol = getCollection('messages');
-    $result = $messagesCol->insertOne([
+    db_insert('messages', [
         'sender_id' => $myId,
         'receiver_id' => $dataReceiverId,
         'tenant_id' => $dataTenantId,

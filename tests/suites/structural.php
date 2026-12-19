@@ -383,11 +383,12 @@ function run_structural(Reporter $reporter): void
     $reporter->test('legacy_id fields are integers and partial unique indexes exist', function (): void {
         $entityCollections = ['users', 'properties', 'units', 'tenants', 'leases', 'rent_records', 'expenses', 'maintenance', 'messages', 'contractors', 'receipts', 'rent_payments', 'notifications', 'payments'];
         foreach ($entityCollections as $name) {
-            $doc = qa_find_one($name);
-            if ($doc === null) {
-                continue;
+            foreach (qa_find($name) as $doc) {
+                Assert::ok(
+                    array_key_exists('legacy_id', $doc) && is_int($doc['legacy_id']) && $doc['legacy_id'] > 0,
+                    "{$name}.legacy_id must be a positive integer"
+                );
             }
-            Assert::ok(array_key_exists('legacy_id', $doc) && is_int($doc['legacy_id']), "{$name}.legacy_id must be an integer");
 
             $legacyIndexes = [];
             foreach (qa_mongo_db()->selectCollection($name)->listIndexes() as $index) {
@@ -449,8 +450,10 @@ function run_structural(Reporter $reporter): void
     });
 
     $reporter->test('Audit writes are insert-only by application pattern', function (): void {
-        audit_log(null, 'qa.structural', ['outcome' => 'success']);
-        Assert::same(1, qa_count('audit_logs', ['action' => 'qa.structural']));
+        $action = 'qa.structural.' . bin2hex(random_bytes(6));
+        $before = qa_count('audit_logs', ['action' => $action]);
+        audit_log(null, $action, ['outcome' => 'success']);
+        Assert::same($before + 1, qa_count('audit_logs', ['action' => $action]));
         $auditSource = qa_source('config/audit.php');
         Assert::contains('insertOne', $auditSource, 'audit_log must use insertOne');
         Assert::notContains('updateOne', $auditSource, 'audit_log must not update existing rows');

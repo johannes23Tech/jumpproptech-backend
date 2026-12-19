@@ -140,7 +140,12 @@ function db_create_indexes(): array
             [['month_for' => 1], [], 'rent_records_month_for'],
             [['status' => 1], [], 'rent_records_status'],
         ],
+        'messages' => [
+            [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'messages_legacy_id'],
+            [['tenant_id' => 1, 'created_at' => -1], [], 'messages_tenant_created'],
+        ],
         'rent_payments' => [
+            [['legacy_id' => 1], ['unique' => true, 'name' => 'legacy_id_1'] + $legacyPartial, 'rent_payments_legacy_id'],
             // A rent record can have several payments over time (submitted,
             // rejected, verified, reversed) — this MUST NOT be unique. If an
             // older unique index exists it is replaced below.
