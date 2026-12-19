@@ -101,12 +101,15 @@ if ($method === 'GET') {
         permission_require($actor, 'notifications.view');
     }
 
-    $userId = isset($user->user_id) ? (int) $user->user_id : null;
+    // Pagination
+    $page = filter_var($_GET['page'] ?? 1, FILTER_VALIDATE_INT) ?: 1;
     $limit = filter_var($_GET['limit'] ?? 50, FILTER_VALIDATE_INT);
     if ($limit === false || $limit < 1 || $limit > 200) {
         $limit = 50;
     }
+    $skip = ($page - 1) * $limit;
 
+    $userId = isset($user->user_id) ? (int) $user->user_id : null;
     $filter = [];
     if ($userId !== null) {
         $filter['$or'] = [
@@ -120,7 +123,7 @@ if ($method === 'GET') {
         $filter['status'] = ['$in' => ['pending', 'sent']];
     }
 
-    $cursor = $notificationsCollection->find($filter, ['sort' => ['created_at' => -1], 'limit' => (int) $limit]);
+    $cursor = $notificationsCollection->find($filter, ['sort' => ['created_at' => -1], 'skip' => $skip, 'limit' => $limit]);
 
     $notifications = [];
     foreach ($cursor as $doc) {
@@ -128,7 +131,15 @@ if ($method === 'GET') {
         $notifications[] = $doc;
     }
 
-    json_out($notifications);
+    // Count total for pagination metadata
+    $total = $notificationsCollection->countDocuments($filter);
+
+    json_out([
+        'page' => $page,
+        'limit' => $limit,
+        'total' => $total,
+        'notifications' => $notifications,
+    ]);
     exit();
 }
 

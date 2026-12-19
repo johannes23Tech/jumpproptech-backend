@@ -12,8 +12,6 @@ declare(strict_types=1);
 
 const QA_ROOT = __DIR__ . '/..';
 const QA_DB = 'jumpproptech_qa';
-const QA_DB_USER = 'jpt_qa';
-const QA_DB_PASS = 'QaDbPass!2026';
 const QA_PASSWORD = 'QaTest!2026';
 const QA_JWT_SECRET = 'qa-only-jwt-secret-0123456789abcdef0123456789abcdef';
 const QA_CRON_SECRET = 'qa-only-cron-secret-0123456789abcdef';
@@ -249,51 +247,204 @@ final class Reporter
 }
 
 // ---------------------------------------------------------------------------
-// Database helpers
+// MongoDB QA helpers (strict database-name guard)
 // ---------------------------------------------------------------------------
 
-function qa_pdo(): PDO
+/**
+ * Load plain KEY=value entries from the project .env without printing values.
+ *
+ * Existing environment variables win (so CI/deployment overrides still work),
+ * except QA_DB which is always forced later by the runner.
+ *
+ * @return array<string,string>
+ */
+function qa_load_dotenv(string $path = QA_ROOT . '/.env'): array
 {
-    static $pdo = null;
-    if ($pdo === null) {
-        $pdo = new PDO(
-            'mysql:host=127.0.0.1;dbname=' . QA_DB . ';charset=utf8mb4',
-            QA_DB_USER,
-            QA_DB_PASS,
-            [
-                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-                PDO::ATTR_EMULATE_PREPARES => false,
-                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-            ]
-        );
+    $loaded = [];
+    if (!is_file($path)) {
+        return $loaded;
     }
-    return $pdo;
+    $lines = file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+    foreach ($lines as $line) {
+        $line = trim($line);
+        if ($line === '' || strpos($line, '#') === 0 || strpos($line, '=') === false) {
+            continue;
+        }
+        [$key, $value] = explode('=', $line, 2);
+        $key = trim($key);
+        $value = trim($value);
+        if ($key === '') {
+            continue;
+        }
+        if (strlen($value) >= 2) {
+            $first = $value[0];
+            $last = $value[strlen($value) - 1];
+            if (($first === '"' && $last === '"') || ($first === "'" && $last === "'")) {
+                $value = substr($value, 1, -1);
+            }
+        }
+        $loaded[$key] = $value;
+        if (getenv($key) === false) {
+            putenv($key . '=' . $value);
+            $_ENV[$key] = $value;
+        }
+    }
+    return $loaded;
 }
 
-function qa_query(string $sql, array $params = []): array
+function qa_assert_qa_database(string $name): void
 {
-    $stmt = qa_pdo()->prepare($sql);
-    $stmt->execute($params);
-    return $stmt->fetchAll();
+    if ($name !== QA_DB) {
+        throw new RuntimeException('Refusing to touch database "' . $name . '": QA may only use ' . QA_DB);
+    }
 }
 
-function qa_value(string $sql, array $params = [])
+/** @return MongoDB\Database */
+function qa_mongo_db(?string $dbName = null): MongoDB\Database
 {
-    $stmt = qa_pdo()->prepare($sql);
-    $stmt->execute($params);
-    return $stmt->fetchColumn();
+    static $client = null;
+    static $dbs = [];
+    $target = $dbName ?? QA_DB;
+    qa_assert_qa_database($target);
+
+    if (isset($dbs[$target])) {
+        return $dbs[$target];
+    }
+
+    require_once QA_ROOT . '/vendor/autoload.php';
+
+    $uri = getenv('MONGO_URI');
+    if ($uri === false || trim((string) $uri) === '') {
+        throw new RuntimeException('MONGO_URI is not configured; cannot connect to QA database.');
+    }
+
+    if ($client === null) {
+        $client = new MongoDB\Client((string) $uri, [
+            'connectTimeoutMS' => 15000,
+            'socketTimeoutMS' => 60000,
+            'serverSelectionTimeoutMS' => 15000,
+        ], [
+            'typeMap' => [
+                'array' => 'array',
+                'document' => 'array',
+                'root' => 'array',
+            ],
+        ]);
+    }
+
+    $selected = $client->selectDatabase($target);
+    qa_assert_qa_database($selected->getDatabaseName());
+    $dbs[$target] = $selected;
+    return $selected;
 }
 
-function qa_exec(string $sql, array $params = []): int
+function qa_bson_convert($value)
 {
-    $stmt = qa_pdo()->prepare($sql);
-    $stmt->execute($params);
-    return $stmt->rowCount();
+    if ($value instanceof DateTimeInterface) {
+        return new MongoDB\BSON\UTCDateTime($value);
+    }
+    if (is_array($value)) {
+        $out = [];
+        foreach ($value as $key => $item) {
+            $out[$key] = qa_bson_convert($item);
+        }
+        return $out;
+    }
+    return $value;
+}
+
+function qa_normalize($value)
+{
+    if ($value instanceof MongoDB\BSON\ObjectId) {
+        return (string) $value;
+    }
+    if ($value instanceof MongoDB\BSON\UTCDateTime) {
+        return $value->toDateTime()->format('Y-m-d H:i:s');
+    }
+    if ($value instanceof DateTimeInterface) {
+        return $value->format('Y-m-d H:i:s');
+    }
+    if (is_array($value)) {
+        $out = [];
+        foreach ($value as $key => $item) {
+            $out[$key] = qa_normalize($item);
+        }
+        return $out;
+    }
+    if ($value instanceof Traversable) {
+        return qa_normalize(iterator_to_array($value));
+    }
+    return $value;
+}
+
+/**
+ * @return array<int,array<string,mixed>>
+ */
+function qa_find(string $collection, array $filter = [], array $options = []): array
+{
+    $options['typeMap'] = ['root' => 'array', 'document' => 'array', 'array' => 'array'];
+    $rows = [];
+    foreach (qa_mongo_db()->selectCollection($collection)->find(qa_bson_convert($filter), $options) as $doc) {
+        $rows[] = qa_normalize($doc);
+    }
+    return $rows;
+}
+
+function qa_find_one(string $collection, array $filter = [], array $options = []): ?array
+{
+    $options['typeMap'] = ['root' => 'array', 'document' => 'array', 'array' => 'array'];
+    $doc = qa_mongo_db()->selectCollection($collection)->findOne(qa_bson_convert($filter), $options);
+    return $doc === null ? null : qa_normalize($doc);
+}
+
+function qa_count(string $collection, array $filter = []): int
+{
+    return (int) qa_mongo_db()->selectCollection($collection)->countDocuments(qa_bson_convert($filter));
+}
+
+/**
+ * Insert a document for test setup, providing a unique integer legacy_id when
+ * not supplied. Returns the inserted document including `id` and `_id`.
+ *
+ * @return array<string,mixed>
+ */
+function qa_insert(string $collection, array $doc): array
+{
+    $col = qa_mongo_db()->selectCollection($collection);
+    if (!isset($doc['legacy_id']) || (int) $doc['legacy_id'] < 1) {
+        $highest = $col->find([], ['sort' => ['legacy_id' => -1], 'limit' => 1, 'projection' => ['legacy_id' => 1]])->toArray();
+        $max = 0;
+        foreach ($highest as $row) {
+            $max = max($max, (int) ($row['legacy_id'] ?? 0));
+        }
+        $doc['legacy_id'] = $max + 1;
+    }
+    $doc = qa_bson_convert($doc);
+    $result = $col->insertOne($doc);
+    $doc['_id'] = (string) $result->getInsertedId();
+    $doc['id'] = (int) $doc['legacy_id'];
+    return qa_normalize($doc);
+}
+
+function qa_update(string $collection, array $filter, array $set): int
+{
+    $result = qa_mongo_db()->selectCollection($collection)->updateMany(
+        qa_bson_convert($filter),
+        ['$set' => qa_bson_convert($set)]
+    );
+    return $result->getModifiedCount();
+}
+
+function qa_delete(string $collection, array $filter = []): int
+{
+    $result = qa_mongo_db()->selectCollection($collection)->deleteMany(qa_bson_convert($filter));
+    return $result->getDeletedCount();
 }
 
 function qa_reset_rate_limits(): void
 {
-    qa_pdo()->exec('DELETE FROM rate_limits');
+    qa_assert_qa_database(qa_mongo_db()->getDatabaseName());
+    qa_mongo_db()->selectCollection('rate_limits')->deleteMany([]);
 }
 
 // ---------------------------------------------------------------------------
@@ -313,10 +464,7 @@ function qa_base_env(array $overrides = []): array
     return array_merge($env, [
         'APP_ENV' => 'development',
         'APP_TIMEZONE' => 'Africa/Johannesburg',
-        'DB_HOST' => '127.0.0.1',
-        'DB_NAME' => QA_DB,
-        'DB_USER' => QA_DB_USER,
-        'DB_PASS' => QA_DB_PASS,
+        'MONGO_DB' => QA_DB,
         'JWT_SECRET' => QA_JWT_SECRET,
         'JWT_EXPIRY' => '3600',
         'JWT_ISSUER' => 'jumpproptech',
@@ -331,6 +479,7 @@ function qa_base_env(array $overrides = []): array
         'MAIL_ENCRYPTION' => 'none',
         'MAIL_FROM' => 'qa@example.test',
         'MAIL_FROM_NAME' => 'Jump PropTech QA',
+        'SMS_PROVIDER' => 'dryrun',
         'TRUSTED_PROXIES' => '127.0.0.1,::1,10.0.0.0/8',
     ], $overrides);
 }

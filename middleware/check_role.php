@@ -1,5 +1,14 @@
 <?php
 // middleware/check_role.php
+//
+// Canonical authentication and authorization middleware for JUMP PROPTECH.
+// Handles:
+// - JWT access-token validation
+// - Token expiration and single-device revocation
+// - Token version invalidation (global session bump)
+// - Role-based access control using approved staff roles
+// - Tenant/data isolation based on authenticated user's scope
+// - Audit logging of authentication events
 
 require_once __DIR__ . '/../vendor/autoload.php';
 require_once __DIR__ . '/../config/jwt.php';
@@ -10,10 +19,7 @@ require_once __DIR__ . '/../config/permissions.php';
 use \Firebase\JWT\JWT;
 use \Firebase\JWT\Key;
 
-/**
- * Read a request header case-insensitively. Falls back to $_SERVER when
- * getallheaders() is unavailable (some FPM configurations).
- */
+// --- Helper: Read request header case-insensitively ---
 function auth_request_header(string $name): ?string
 {
     static $headers = null;
@@ -41,7 +47,12 @@ function auth_request_header(string $name): ?string
     return null;
 }
 
-function authenticate() {
+// --- Core authentication function ---
+//
+// Returns the decoded JWT payload if authentication succeeds.
+// Exits (security_json_response) on failure.
+function authenticate()
+{
     require_once __DIR__ . '/../config/db.php';
 
     $authHeader = auth_request_header('Authorization');
@@ -106,7 +117,7 @@ function authenticate() {
         $decoded->staff_role = $currentUser['staff_role'] ?? null;
         $decoded->account_type = $currentUser['account_type'] ?? (($currentUser['role'] ?? 'tenant') === 'tenant' ? 'tenant' : 'staff');
         $decoded->company_id = isset($currentUser['company_id']) ? (int) $currentUser['company_id'] : null;
-        $decoded->effective_role = permission_role_for_user(docToArray($currentUser));
+        $decoded->effective_role = permission_role_for_user($currentUser);
 
         // The SaaS subscription gate is retired: JUMP PROPTECH is an internal
         // company system, not a subscription product. The column remains
@@ -130,4 +141,3 @@ function authenticate() {
         security_json_response(401, ["message" => "Invalid or expired token."]);
     }
 }
-?>

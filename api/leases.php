@@ -52,6 +52,12 @@ if ($method === 'GET') {
     $tenantId = filter_var($_GET['tenant_id'] ?? 0, FILTER_VALIDATE_INT);
     $status = isset($_GET['status']) && is_string($_GET['status']) ? strtolower(trim($_GET['status'])) : '';
 
+    // Pagination
+    $page = filter_var($_GET['page'] ?? 1, FILTER_VALIDATE_INT) ?: 1;
+    $limit = filter_var($_GET['limit'] ?? 20, FILTER_VALIDATE_INT) ?: 20;
+    $limit = min($limit, 100); // max page size
+    $skip = ($page - 1) * $limit;
+
     $leasesCol = getCollection('leases');
     $tenantsCol = getCollection('tenants');
     $unitsCol = getCollection('units');
@@ -68,7 +74,7 @@ if ($method === 'GET') {
     }
 
     $leases = [];
-    foreach ($leasesCol->find($filter, ['sort' => ['legacy_id' => -1], 'limit' => 300]) as $doc) {
+    foreach ($leasesCol->find($filter, ['sort' => ['legacy_id' => -1], 'skip' => $skip, 'limit' => $limit]) as $doc) {
         $lease = docToArray($doc);
         $tenant = $tenantsCol->findOne(['legacy_id' => (int) ($lease['tenant_id'] ?? 0)]);
         $unit = $unitsCol->findOne(['legacy_id' => (int) ($lease['unit_id'] ?? 0)]);
@@ -78,7 +84,7 @@ if ($method === 'GET') {
         $lease['unit_number'] = $unit['unit_number'] ?? null;
 
         $property = $unit ? $propertiesCol->findOne(['legacy_id' => (int) ($unit['property_id'] ?? 0)]) : null;
-        $lease['property_name'] = $property['name'] ?? null;
+        $lease['property_name'] = $property ? $property['name'] : null;
 
         $building = $unit && !empty($unit['building_id'])
             ? $buildingsCol->findOne(['legacy_id' => (int) $unit['building_id']])
@@ -91,8 +97,8 @@ if ($method === 'GET') {
         $leases[] = $lease;
     }
 
-    json_out($leases);
-    exit();
+    // Count total for pagination metadata
+    $total = $leasesCol->countDocuments($filter);
 }
 
 if ($method === 'POST') {

@@ -25,8 +25,14 @@ $rentCol = getCollection('rent_records');
 if ($method === 'GET') {
     permission_require($actor, 'tenants.view');
 
+    // Pagination
+    $page = filter_var($_GET['page'] ?? 1, FILTER_VALIDATE_INT) ?: 1;
+    $limit = filter_var($_GET['limit'] ?? 20, FILTER_VALIDATE_INT) ?: 20;
+    $limit = min($limit, 100); // max page size
+    $skip = ($page - 1) * $limit;
+
     // Single-company portfolio: authorised staff see every company tenant.
-    $cursor = $tenantsCol->find([], ['sort' => ['legacy_id' => -1]]);
+    $cursor = $tenantsCol->find([], ['sort' => ['legacy_id' => -1], 'skip' => $skip, 'limit' => $limit]);
 
     $tenants = [];
     foreach ($cursor as $t) {
@@ -53,7 +59,15 @@ if ($method === 'GET') {
         $tenants[] = $t;
     }
 
-    json_out($tenants);
+    // Count total for pagination metadata
+    $total = $tenantsCol->countDocuments([]);
+
+    json_out([
+        'page' => $page,
+        'limit' => $limit,
+        'total' => $total,
+        'tenants' => $tenants,
+    ]);
     exit();
 }
 

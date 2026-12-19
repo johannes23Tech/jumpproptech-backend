@@ -13,11 +13,11 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/config.php';
+require_once __DIR__ . '/security.php'; // provides SMS_* rate-limit constants
+require_once __DIR__ . '/circuit_breaker.php';
 
-const SMS_MAX_PER_HOUR_PER_PHONE = 3;
-const SMS_MAX_PER_HOUR_PER_IP = 5;
-const SMS_OTP_EXPIRY_SECONDS = 300; // 5 minutes
-const SMS_OTP_MAX_ATTEMPTS = 5;
+// SMS_MAX_PER_HOUR_PER_PHONE, SMS_MAX_PER_HOUR_PER_IP, SMS_OTP_EXPIRY_SECONDS
+// and SMS_OTP_MAX_ATTEMPTS are defined in config/security.php.
 
 function sms_provider(): string
 {
@@ -106,6 +106,18 @@ function sms_send_otp(string $phone, string $otpCode, string $type = 'otp'): arr
             ];
         }
 
+        $breaker = get_circuit_breaker('sms', [
+            'failure_threshold' => 3,
+            'recovery_timeout' => 60,
+            'timeout' => 10,
+        ]);
+        if (!$breaker->allow()) {
+            return [
+                'success' => false,
+                'message' => 'SMS service temporarily unavailable. Please try again later.',
+            ];
+        }
+
         $url = "https://api.twilio.com/2010-04-01/Accounts/{$accountSid}/Messages.json";
         $body = [
             'From' => $fromNumber,
@@ -121,7 +133,8 @@ function sms_send_otp(string $phone, string $otpCode, string $type = 'otp'): arr
                 CURLOPT_POSTFIELDS => http_build_query($body),
                 CURLOPT_USERPWD => "{$accountSid}:{$authToken}",
                 CURLOPT_HTTPHEADER => ['Content-Type: application/x-www-form-urlencoded'],
-                CURLOPT_TIMEOUT => 15,
+                CURLOPT_CONNECTTIMEOUT => 5,
+                CURLOPT_TIMEOUT => 10,
             ]);
             $response = curl_exec($ch);
             $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -129,7 +142,8 @@ function sms_send_otp(string $phone, string $otpCode, string $type = 'otp'): arr
             curl_close($ch);
 
             if ($curlError || $httpCode >= 400) {
-                error_log("Twilio SMS failed (HTTP {$httpCode}): {$curlError} {$response}");
+                $breaker->record_failure();
+                error_log("Twilio SMS failed (HTTP {$httpCode}): {$curlError}");
                 return [
                     'success' => false,
                     'message' => 'Failed to send SMS. Please try again later.',
@@ -137,13 +151,15 @@ function sms_send_otp(string $phone, string $otpCode, string $type = 'otp'): arr
             }
 
             $decoded = json_decode($response, true);
+            $breaker->record_success();
             return [
                 'success' => true,
                 'message' => 'SMS sent successfully.',
                 'provider_message_id' => $decoded['sid'] ?? null,
             ];
         } catch (Throwable $e) {
-            error_log("Twilio SMS exception: " . $e->getMessage());
+            $breaker->record_failure();
+            error_log("Twilio SMS exception: " . get_class($e));
             return [
                 'success' => false,
                 'message' => 'Failed to send SMS. Please try again later.',

@@ -3,12 +3,12 @@
  * JumpPropTech backend QA runner.
  *
  * Usage:
- *   php tests/setup_database.php     # (re)create and seed the disposable DB
+ *   php tests/setup_database.php     # (re)seed the disposable QA database
  *   php tests/run.php [suite]        # suite: all|structural|unit|functional|nonfunctional
  *
- * The runner never touches the real `jumpproptech` database. It only talks to
- * the disposable `jumpproptech_qa` schema and local PHP servers bound to
- * 127.0.0.1.
+ * The runner never touches the real `jumpproptech` database. It refuses to run
+ * unless the selected database is exactly `jumpproptech_qa`, and only talks to
+ * local PHP servers bound to 127.0.0.1.
  */
 
 declare(strict_types=1);
@@ -22,14 +22,14 @@ if (!in_array($only, $valid, true)) {
     exit(2);
 }
 
-// Configuration for the test process itself (JWT/MFA helpers read these).
+// Load real connection settings without printing values, then force the QA
+// database and QA-only authentication/secrets.
+qa_load_dotenv();
+
 foreach ([
     'APP_ENV' => 'development',
     'APP_TIMEZONE' => 'Africa/Johannesburg',
-    'DB_HOST' => '127.0.0.1',
-    'DB_NAME' => QA_DB,
-    'DB_USER' => QA_DB_USER,
-    'DB_PASS' => QA_DB_PASS,
+    'MONGO_DB' => QA_DB,
     'JWT_SECRET' => QA_JWT_SECRET,
     'JWT_EXPIRY' => '3600',
     'JWT_ISSUER' => 'jumpproptech',
@@ -44,24 +44,37 @@ foreach ([
     'MAIL_ENCRYPTION' => 'none',
     'MAIL_FROM' => 'qa@example.test',
     'MAIL_FROM_NAME' => 'Jump PropTech QA',
+    'SMS_PROVIDER' => 'dryrun',
     'TRUSTED_PROXIES' => '127.0.0.1,::1,10.0.0.0/8',
 ] as $key => $value) {
     putenv($key . '=' . $value);
     $_ENV[$key] = $value;
 }
 
+// Strict QA database guard: abort before loading suites if the selected
+// database is not exactly jumpproptech_qa.
+if (getenv('MONGO_DB') !== QA_DB) {
+    fwrite(STDERR, 'Refusing to run: MONGO_DB must be ' . QA_DB . PHP_EOL);
+    exit(2);
+}
+
+try {
+    $db = qa_mongo_db(QA_DB);
+    if ($db->getDatabaseName() !== QA_DB) {
+        fwrite(STDERR, 'Refusing to run: selected database is not ' . QA_DB . PHP_EOL);
+        exit(2);
+    }
+    $db->command(['ping' => 1])->toArray();
+} catch (Throwable $e) {
+    fwrite(STDERR, 'The disposable QA MongoDB database is not reachable: ' . $e->getMessage() . PHP_EOL);
+    fwrite(STDERR, 'Run `php tests/setup_database.php` first (requires MONGO_URI in .env).' . PHP_EOL);
+    exit(2);
+}
+
 require_once __DIR__ . '/suites/structural.php';
 require_once __DIR__ . '/suites/unit.php';
 require_once __DIR__ . '/suites/functional.php';
 require_once __DIR__ . '/suites/nonfunctional.php';
-
-try {
-    qa_pdo()->query('SELECT 1');
-} catch (Throwable $e) {
-    fwrite(STDERR, 'The disposable QA database is not reachable: ' . $e->getMessage() . PHP_EOL);
-    fwrite(STDERR, 'Run `php tests/setup_database.php` first (and make sure MySQL/MariaDB is running).' . PHP_EOL);
-    exit(2);
-}
 
 $reporter = new Reporter();
 

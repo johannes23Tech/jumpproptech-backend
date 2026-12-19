@@ -11,18 +11,47 @@ const SECURITY_PASSWORD_MIN = 8;
 const SECURITY_PASSWORD_MAX = 12;
 const SECURITY_PASSWORD_MAX_BYTES = 72;
 
+// --- Standardized JSON response ---
+
 function security_json_response(int $status, array $payload, array $headers = []): void
 {
     http_response_code($status);
     header('Content-Type: application/json; charset=utf-8');
     header('X-Content-Type-Options: nosniff');
     header('Cache-Control: no-store');
+
+    // Inject request_id into meta if missing
+    if (!isset($payload['meta'])) {
+        $payload['meta'] = [];
+    }
+    if (!isset($payload['meta']['request_id'])) {
+        $payload['meta']['request_id'] = (string) ($_SERVER['HTTP_X_REQUEST_ID'] ?? bin2hex(random_bytes(16)));
+    }
+
+    // Standardize error response format without discarding the endpoint's
+    // specific error message.
+    if ($status >= 400) {
+        if (!isset($payload['success'])) {
+            $payload['success'] = false;
+        }
+        if (!isset($payload['message']) || $payload['message'] === '') {
+            $payload['message'] = 'An error occurred';
+        }
+    }
+
+    // Ensure success field is always present
+    if (!isset($payload['success'])) {
+        $payload['success'] = true;
+    }
+
     foreach ($headers as $name => $value) {
         header($name . ': ' . $value);
     }
     echo json_encode(normalize_bson($payload));
     exit();
 }
+
+// --- Client IP detection ---
 
 function security_client_ip(): string
 {
@@ -95,6 +124,8 @@ function security_ip_in_list(string $ip, array $list): bool
     }
     return false;
 }
+
+// --- Input sanitization & validation ---
 
 function security_clean_text($value, int $maxLength = 255): string
 {
@@ -216,8 +247,14 @@ function security_rate_limit_retry(string $bucket, string $identifier): int
         ]);
         if ($doc) {
             $lockedUntil = $doc['locked_until'] ?? null;
-            if ($lockedUntil instanceof DateTime) {
-                $retry = (int) ($lockedUntil->getTimestamp() - $now->getTimestamp());
+            $lockedAt = null;
+            if ($lockedUntil instanceof MongoDB\BSON\UTCDateTime) {
+                $lockedAt = (int) floor($lockedUntil->toDateTime()->getTimestamp());
+            } elseif ($lockedUntil instanceof DateTimeInterface) {
+                $lockedAt = $lockedUntil->getTimestamp();
+            }
+            if ($lockedAt !== null) {
+                $retry = $lockedAt - $now->getTimestamp();
                 return $retry > 0 ? $retry : 0;
             }
         }
@@ -237,7 +274,7 @@ function security_rate_limit_hit(string $bucket, string $identifier, int $maxAtt
         $windowStart = (clone $now)->modify('-' . $windowSeconds . ' seconds');
         $lockUntil = (clone $now)->modify('+' . $lockSeconds . ' seconds');
 
-        // Per-phone/IP
+        // Per-identifier
         $col->updateOne(
             ['bucket' => $bucket, 'identifier' => $key],
             [
@@ -317,4 +354,270 @@ function security_token_is_revoked(string $jti): bool
         error_log('Token denylist read failed: ' . $e->getMessage());
         return false;
     }
+}
+
+// --- XSS Protection ---
+
+function security_escape_html(string $value): string
+{
+    return htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+}
+
+// --- CORS Helper ---
+
+function security_check_cors(): bool
+{
+    $requestOrigin = $_SERVER['HTTP_ORIGIN'] ?? '';
+    $allowedOrigins = explode(',', getenv('CORS_ALLOWED_ORIGINS') ?? '');
+    $allowLocalhost = !isset($_ENV['APP_ENV']) || $_ENV['APP_ENV'] !== 'production';
+
+    $originAllowed = $requestOrigin === '' || in_array(trim($requestOrigin), $allowedOrigins, true);
+
+    // Allow localhost in non-production
+    if (!$originAllowed && $allowLocalhost) {
+        $localOrigins = [
+            'http://localhost',
+            'http://localhost:3000',
+            'http://localhost:5173',
+            'http://127.0.0.1',
+            'http://127.0.0.1:3000',
+            'http://127.0.0.1:5173',
+        ];
+        $originAllowed = in_array(trim($requestOrigin), $localOrigins, true);
+    }
+
+    if (!$originAllowed) {
+        http_response_code(403);
+        header("Vary: Origin");
+        echo json_encode(["message" => "Origin not allowed."]);
+        exit();
+    }
+
+    header("Vary: Origin");
+    if ($requestOrigin !== '') {
+        header("Access-Control-Allow-Origin: " . $requestOrigin);
+    }
+
+    header("Access-Control-Allow-Methods: GET, POST, OPTIONS, DELETE, PUT, PATCH");
+    header("Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-Request-ID");
+    header("Access-Control-Max-Age: 600");
+    header("Content-Type: application/json; charset=UTF-8");
+
+    // Handle preflight
+    if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
+        http_response_code(200);
+        exit();
+    }
+
+    return $originAllowed === true;
+}
+
+// --- SQL/NoSQL Injection Protection for MongoDB ---
+
+function security_sanitize_mongodb_id($value): ?string
+{
+    if ($value === null || $value === '') {
+        return null;
+    }
+    if (is_int($value)) {
+        return (string) $value;
+    }
+    if (is_string($value)) {
+        // Validate it's a valid integer legacy_id or ObjectId string
+        if (ctype_digit($value)) {
+            return (string) (int) $value;
+        }
+        if (\MongoDB\BSON\ObjectId::isValid($value)) {
+            return $value;
+        }
+    }
+    return null;
+}
+
+// --- OTP Abuse Prevention ---
+
+const SMS_MAX_PER_HOUR_PER_PHONE = 3;
+const SMS_MAX_PER_HOUR_PER_IP = 5;
+const SMS_OTP_EXPIRY_SECONDS = 300; // 5 minutes
+const SMS_OTP_MAX_ATTEMPTS = 5;
+
+function security_otp_rate_limit_retry(string $phone, string $ip): int
+{
+    try {
+        $col = getCollection('rate_limits');
+        $now = new DateTime();
+
+        // Per-phone OTP attempts (last hour)
+        $phoneKey = hash('sha256', 'otp|phone|' . $phone);
+        $phoneDoc = $col->findOne([
+            'bucket' => 'otp_phone',
+            'identifier' => $phoneKey,
+            'locked_until' => ['$gt' => $now],
+        ]);
+        $phoneAttempts = $phoneDoc ? (int) ($phoneDoc['attempts'] ?? 0) : 0;
+
+        // Per-IP OTP attempts (last hour)
+        $ipKey = hash('sha256', 'otp|ip|' . $ip);
+        $ipDoc = $col->findOne([
+            'bucket' => 'otp_ip',
+            'identifier' => $ipKey,
+            'locked_until' => ['$gt' => $now],
+        ]);
+        $ipAttempts = $ipDoc ? (int) ($ipDoc['attempts'] ?? 0) : 0;
+
+        // Check if phone is locked
+        $locked = false;
+        if ($phoneDoc && $phoneDoc['locked_until'] instanceof DateTime) {
+            $retryUntil = $phoneDoc['locked_until']->getTimestamp();
+            $nowTimestamp = $now->getTimestamp();
+            if ($nowTimestamp < $retryUntil) {
+                $locked = true;
+            }
+        }
+
+        return [
+            'phone_attempts' => $phoneAttempts,
+            'ip_attempts' => $ipAttempts,
+            'phone_locked' => $locked,
+        ];
+    } catch (Throwable $e) {
+        error_log('OTP rate limit read failed: ' . $e->getMessage());
+        return ['phone_attempts' => 0, 'ip_attempts' => 0, 'phone_locked' => false];
+    }
+}
+
+function security_otp_rate_limit_hit(string $phone, string $ip): int
+{
+    try {
+        $col = getCollection('rate_limits');
+        $now = new DateTime();
+        $windowStart = (clone $now)->modify('-3600 seconds');
+        $lockUntil = (clone $now)->modify('+3600 seconds');
+
+        // Per-phone
+        $phoneKey = hash('sha256', 'otp|phone|' . $phone);
+        $phoneDoc = $col->findOne(['bucket' => 'otp_phone', 'identifier' => $phoneKey]);
+        $phoneAttempts = $phoneDoc ? (int) ($phoneDoc['attempts'] ?? 0) : 0;
+        $phoneAttempts++;
+
+        $col->updateOne(
+            ['bucket' => 'otp_phone', 'identifier' => $phoneKey],
+            [
+                '$inc' => ['attempts' => 1],
+                '$set' => ['window_start' => $windowStart, 'locked_until' => null],
+            ],
+            ['upsert' => true]
+        );
+
+        if ($phoneAttempts >= SMS_MAX_PER_HOUR_PER_PHONE) {
+            $col->updateOne(
+                ['bucket' => 'otp_phone', 'identifier' => $phoneKey],
+                ['$set' => ['locked_until' => $lockUntil]]
+            );
+        }
+
+        // Per-IP
+        $ipKey = hash('sha256', 'otp|ip|' . $ip);
+        $ipDoc = $col->findOne(['bucket' => 'otp_ip', 'identifier' => $ipKey]);
+        $ipAttempts = $ipDoc ? (int) ($ipDoc['attempts'] ?? 0) : 0;
+        $ipAttempts++;
+
+        $col->updateOne(
+            ['bucket' => 'otp_ip', 'identifier' => $ipKey],
+            [
+                '$inc' => ['attempts' => 1],
+                '$set' => ['window_start' => $windowStart, 'locked_until' => null],
+            ],
+            ['upsert' => true]
+        );
+
+        if ($ipAttempts >= SMS_MAX_PER_HOUR_PER_IP) {
+            $col->updateOne(
+                ['bucket' => 'otp_ip', 'identifier' => $ipKey],
+                ['$set' => ['locked_until' => $lockUntil]]
+            );
+        }
+
+        return max(
+            $phoneAttempts >= SMS_MAX_PER_HOUR_PER_PHONE ? 3600 : 0,
+            $ipAttempts >= SMS_MAX_PER_HOUR_PER_IP ? 3600 : 0
+        );
+    } catch (Throwable $e) {
+        error_log('OTP rate limit hit failed: ' . $e->getMessage());
+        return 0; // Fail open
+    }
+}
+
+// --- Secure file upload validation ---
+
+function security_validate_uploaded_file(?string $fileName, ?string $mimeType, ?int $maxSize = 10 * 1024 * 1024): array
+{
+    $result = [
+        'valid' => false,
+        'error' => '',
+        'stored_name' => null,
+    ];
+
+    if ($fileName === null || $fileName === '') {
+        $result['error'] = 'No file provided.';
+        return $result;
+    }
+
+    // Validate MIME type
+    $allowedTypes = [
+        'application/pdf',
+        'image/jpeg',
+        'image/png',
+        'image/gif',
+        'application/msword',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    ];
+
+    $allowedExtensions = [
+        'pdf',
+        'jpg',
+        'jpeg',
+        'png',
+        'gif',
+        'doc',
+        'docx',
+    ];
+
+    $ext = strtolower(pathinfo($fileName, PATHINFO_EXTENSION));
+    if (!in_array($ext, $allowedExtensions, true)) {
+        $result['error'] = 'Invalid file type. Allowed: ' . implode(', ', $allowedExtensions);
+        return $result;
+    }
+
+    if (!in_array($mimeType ?? '', $allowedTypes, true)) {
+        $result['error'] = 'Invalid MIME type.';
+        return $result;
+    }
+
+    // Validate size
+    if ($maxSize !== null && $fileSize !== null && ($fileSize > $maxSize)) {
+        $result['error'] = 'File too large. Maximum ' . ceil($maxSize / 1024 / 1024) . 'MB.';
+        return $result;
+    }
+
+    // Generate secure stored name
+    $storedName = bin2hex(random_bytes(16)) . '.' . $ext;
+    $result['valid'] = true;
+    $result['stored_name'] = $storedName;
+
+    return $result;
+}
+
+// --- HTTPS Enforcement ---
+
+function security_enforce_https(): bool
+{
+    $isHttps = (!empty($_SERVER['HTTPS']) && strtolower((string) $_SERVER['HTTPS']) !== 'off')
+        || (($_SERVER['SERVER_PORT'] ?? null) === '443')
+        || (strtolower($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
+
+    if ($isHttps) {
+        header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
+    }
+    return $isHttps;
 }

@@ -18,7 +18,16 @@ if (file_exists(__DIR__ . '/../.env')) {
     }
 }
 
-// 2. Security headers (defence in depth; mirror these at the web server).
+// 2. Generate and propagate request ID for distributed tracing
+if (!isset($_SERVER['HTTP_X_REQUEST_ID'])) {
+    $_SERVER['HTTP_X_REQUEST_ID'] = bin2hex(random_bytes(16));
+}
+if (!isset($_ENV['X_REQUEST_ID']) || $_ENV['X_REQUEST_ID'] === '') {
+    $_ENV['X_REQUEST_ID'] = $_SERVER['HTTP_X_REQUEST_ID'];
+}
+
+// Note: X-Request-ID header is added by each endpoint via security_json_response()
+// or json_out() to ensure it's only sent with actual responses, not on every include.
 // Error display is configured below (silent by default, verbose only outside
 // production) so a missing APP_ENV can never leak stack traces.
 

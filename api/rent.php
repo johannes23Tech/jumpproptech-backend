@@ -67,6 +67,34 @@ function rent_tenant_id_for_user(object $user, bool $isStaff): ?int
     return (int) ($doc['legacy_id'] ?? 0);
 }
 
+/**
+ * Guard financial mutations with the strict payment circuit breaker.
+ * Financial operations are never retried automatically; when the breaker is
+ * open we return a controlled 503 and no payment is recorded.
+ */
+function rent_payment_breaker(): CircuitBreaker
+{
+    $breaker = get_circuit_breaker('payment', [
+        'failure_threshold' => 2,
+        'recovery_timeout' => 60,
+        'timeout' => 10,
+        'half_open_max_requests' => 1,
+    ]);
+    if (!$breaker->allow()) {
+        security_json_response(503, [
+            'success' => false,
+            'message' => 'Payment processing is temporarily unavailable. Please retry shortly.',
+            'meta' => [
+                'request_id' => $_SERVER['HTTP_X_REQUEST_ID'] ?? bin2hex(random_bytes(16)),
+                'service' => 'payment',
+                'reason' => 'circuit_open',
+            ],
+        ]);
+    }
+    $GLOBALS['__rent_payment_breaker'] = $breaker;
+    return $breaker;
+}
+
 $rentCol = getCollection('rent_records');
 $tenantsCol = getCollection('tenants');
 $unitsCol = getCollection('units');
@@ -174,6 +202,7 @@ if ($method === 'GET') {
 }
 
 if ($method === 'POST') {
+    try {
     $data = json_decode(file_get_contents("php://input"));
     if (!is_object($data)) {
         security_json_response(400, ["message" => "Invalid request body."]);
@@ -281,6 +310,7 @@ if ($method === 'POST') {
             security_json_response(400, ["message" => 'Upload proof of payment before submitting.']);
         }
 
+        $paymentBreaker = rent_payment_breaker();
         $reference = security_clean_text($data->reference ?? '', 100);
 
         $insert = db_insert('rent_payments', [
@@ -306,6 +336,7 @@ if ($method === 'POST') {
             'meta' => ['tenant_id' => (int) $record['tenant_id']],
         ]);
 
+        $paymentBreaker->record_success();
         security_json_response(201, ["message" => 'Proof of payment submitted for verification.']);
     }
 
@@ -324,7 +355,44 @@ if ($method === 'POST') {
             permission_require($actor, 'payments.verify_eft');
             $methodName = 'EFT';
             $paymentMethod = 'eft';
+        }
 
+        $paymentBreaker = rent_payment_breaker();
+
+        // Idempotency key support — prevent duplicate payments
+        $paymentId = null;
+        $idempotencyKey = isset($data->idempotency_key) ? trim((string) $data->idempotency_key) : null;
+        $idempotencyKeyHash = $idempotencyKey ? hash('sha256', $idempotencyKey) : null;
+        if ($idempotencyKeyHash !== null) {
+            $rentsCol = getCollection('rent_payments');
+            $existing = $rentsCol->findOne([
+                'idempotency_key' => $idempotencyKeyHash,
+                'rent_record_id' => (int) $record['legacy_id'],
+            ]);
+            if ($existing) {
+                // Return the existing receipt — no duplicate payment
+                $receipt = rent_issue_receipt_mongo(
+                    (int) $record['legacy_id'],
+                    (int) $record['tenant_id'],
+                    (int) ($existing['legacy_id'] ?? 0),
+                    $paymentMethod,
+                    (int) $user->user_id
+                );
+                $paymentBreaker->record_success();
+                security_json_response(200, [
+                    'message' => 'Payment recorded (idempotent).',
+                    'receipt_number' => $receipt['receipt_number'],
+                    'receipt_id' => $receipt['id'],
+                    'meta' => ['idempotent' => true, 'existing_payment_id' => (int) ($existing['legacy_id'] ?? 0)],
+                ]);
+                exit();
+            }
+        }
+
+        if ((string) $record['status'] === 'Paid') {
+            security_json_response(409, ["message" => 'This rent record has already been paid.']);
+        }
+        if ($action === 'verify_eft') {
             $rentsCol = getCollection('rent_payments');
             $proof = $rentsCol->findOne([
                 'rent_record_id' => (int) $record['legacy_id'],
@@ -332,13 +400,9 @@ if ($method === 'POST') {
                 'status' => 'submitted',
             ], ['sort' => ['created_at' => -1]]);
             $paymentId = $proof ? (int) ($proof['legacy_id'] ?? 0) : null;
-        }
-
-        if ((string) $record['status'] === 'Paid') {
-            security_json_response(409, ["message" => 'This rent record has already been paid.']);
-        }
-        if ($action === 'verify_eft' && !$paymentId) {
-            security_json_response(409, ["message" => 'There is no EFT proof awaiting verification for this record.']);
+            if (!$paymentId) {
+                security_json_response(409, ["message" => 'There is no EFT proof awaiting verification for this record.']);
+            }
         }
 
         $receipt = rent_issue_receipt_mongo(
@@ -353,7 +417,30 @@ if ($method === 'POST') {
             $rentsCol = getCollection('rent_payments');
             $rentsCol->updateOne(
                 ['legacy_id' => $paymentId],
-                ['$set' => ['receipt_id' => $receipt['id']]]
+                ['$set' => ['receipt_id' => $receipt['id']]],
+                ['writeConcern' => new \MongoDB\Driver\WriteConcern('majority', 10000)]
+            );
+        } else {
+            // Insert new rent_payment with write concern and idempotency key
+            $newPayment = db_insert('rent_payments', [
+                'rent_record_id' => (int) $record['legacy_id'],
+                'tenant_id' => (int) $record['tenant_id'],
+                'method' => $paymentMethod,
+                'amount' => (float) $record['amount'],
+                'status' => 'verified',
+                'proof_url' => null,
+                'reference' => null,
+                'submitted_by' => (int) $user->user_id,
+                'verified_by' => (int) $user->user_id,
+                'verified_at' => new DateTime(),
+                'idempotency_key' => $idempotencyKeyHash,
+            ], ['w' => 'majority', 'wtimeout' => 10000]);
+
+            // Link receipt to the new payment
+            getCollection('rent_payments')->updateOne(
+                ['legacy_id' => (int) $newPayment['id']],
+                ['$set' => ['receipt_id' => $receipt['id']]],
+                ['writeConcern' => new \MongoDB\Driver\WriteConcern('majority', 10000)]
             );
         }
 
@@ -367,6 +454,7 @@ if ($method === 'POST') {
             ],
         ]);
 
+        $paymentBreaker->record_success();
         security_json_response(200, [
             'message' => 'Payment recorded.',
             'receipt_number' => $receipt['receipt_number'],
@@ -377,6 +465,8 @@ if ($method === 'POST') {
     // Record card machine payment
     if ($action === 'record_card_machine') {
         permission_require($actor, 'payments.record_cash');
+
+        $paymentBreaker = rent_payment_breaker();
 
         $methodRaw = isset($data->method) && is_string($data->method)
             ? strtolower(trim((string) $data->method)) : '';
@@ -391,6 +481,31 @@ if ($method === 'POST') {
 
         $reference = security_clean_text($data->reference ?? '', 100);
         $note = security_clean_text($data->note ?? '', 500);
+
+        // Idempotency key support — prevent duplicate payments
+        $idempotencyKey = isset($data->idempotency_key) ? trim((string) $data->idempotency_key) : null;
+        $idempotencyKeyHash = $idempotencyKey ? hash('sha256', $idempotencyKey) : null;
+        if ($idempotencyKeyHash !== null) {
+            $rentsCol = getCollection('rent_payments');
+            $existing = $rentsCol->findOne([
+                'idempotency_key' => $idempotencyKeyHash,
+                'rent_record_id' => (int) $record['legacy_id'],
+            ]);
+            if ($existing) {
+                // Return the existing receipt — no duplicate payment
+                $receiptNumber = 'RCPT-' . date('Ymd') . '-' . str_pad((string) ($existing['legacy_id'] ?? 0), 6, '0', STR_PAD_LEFT);
+                $paymentBreaker->record_success();
+                security_json_response(200, [
+                    'message' => 'Payment recorded (idempotent).',
+                    'receipt_number' => $receiptNumber,
+                    'receipt_id' => (int) ($existing['legacy_id'] ?? 0),
+                    'method' => $methodRaw,
+                    'amount' => $amount,
+                    'meta' => ['idempotent' => true, 'existing_payment_id' => (int) ($existing['legacy_id'] ?? 0)],
+                ]);
+                exit();
+            }
+        }
 
         if ((string) $record['status'] === 'Paid') {
             security_json_response(409, ["message" => 'This rent record has already been paid.']);
@@ -407,7 +522,8 @@ if ($method === 'POST') {
             'submitted_by' => (int) $user->user_id,
             'verified_by' => (int) $user->user_id,
             'verified_at' => new DateTime(),
-        ]);
+            'idempotency_key' => $idempotencyKeyHash,
+        ], ['w' => 'majority', 'wtimeout' => 10000]);
 
         $paymentId = (int) $insert['id'];
 
@@ -415,7 +531,8 @@ if ($method === 'POST') {
 
         getCollection('rent_payments')->updateOne(
             ['legacy_id' => $paymentId],
-            ['$set' => ['receipt_id' => $receiptNumber]]
+            ['$set' => ['receipt_id' => $receiptNumber]],
+            ['writeConcern' => new \MongoDB\Driver\WriteConcern('majority', 10000)]
         );
 
         $rentCol->updateOne(
@@ -436,6 +553,7 @@ if ($method === 'POST') {
             ],
         ]);
 
+        $paymentBreaker->record_success();
         security_json_response(200, [
             'message' => 'Card machine payment recorded.',
             'receipt_number' => $receiptNumber,
@@ -448,6 +566,8 @@ if ($method === 'POST') {
     // Reject EFT proof
     if ($action === 'reject_eft') {
         permission_require($actor, 'payments.verify_eft');
+
+        $paymentBreaker = rent_payment_breaker();
 
         $reason = security_clean_text($data->reason ?? '', 500);
         if (strlen($reason) < 3) {
@@ -474,7 +594,8 @@ if ($method === 'POST') {
                 'rejection_reason' => $reason,
                 'verified_by' => (int) $user->user_id,
                 'verified_at' => new DateTime(),
-            ]]
+            ]],
+            ['writeConcern' => new \MongoDB\Driver\WriteConcern('majority', 10000)]
         );
 
         $rentCol->updateOne(
@@ -488,12 +609,15 @@ if ($method === 'POST') {
             'meta' => ['payment_id' => $paymentId, 'reason' => $reason],
         ]);
 
+        $paymentBreaker->record_success();
         security_json_response(200, ["message" => 'Proof of payment rejected.']);
     }
 
     // Reverse a verified payment
     if ($action === 'reverse') {
         permission_require($actor, 'payments.reverse');
+
+        $paymentBreaker = rent_payment_breaker();
 
         $reason = security_clean_text($data->reason ?? '', 500);
         if (strlen($reason) < 3) {
@@ -519,7 +643,8 @@ if ($method === 'POST') {
                 'reversed_by' => (int) $user->user_id,
                 'reversed_at' => new DateTime(),
                 'reversal_reason' => $reason,
-            ]]
+            ]],
+            ['writeConcern' => new \MongoDB\Driver\WriteConcern('majority', 10000)]
         );
 
         if (!empty($verified['receipt_id'])) {
@@ -531,7 +656,8 @@ if ($method === 'POST') {
                     'voided_by' => (int) $user->user_id,
                     'voided_at' => new DateTime(),
                     'void_reason' => $reason,
-                ]]
+                ]],
+                ['writeConcern' => new \MongoDB\Driver\WriteConcern('majority', 10000)]
             );
         }
 
@@ -551,10 +677,43 @@ if ($method === 'POST') {
             'meta' => ['payment_id' => (int) $paymentId, 'reason' => $reason],
         ]);
 
+        $paymentBreaker->record_success();
         security_json_response(200, ["message" => 'Payment reversed and the receipt was voided.']);
     }
 
     security_json_response(400, ['message' => 'Unsupported action.']);
+    } catch (Throwable $e) {
+        $paymentBreaker = $GLOBALS['__rent_payment_breaker'] ?? null;
+        $isDuplicateKey = mongo_is_duplicate_key_error($e);
+        if ($isDuplicateKey) {
+            error_log('Rent payment duplicate-key race detected: ' . get_class($e));
+            security_json_response(409, [
+                'success' => false,
+                'message' => 'A payment request with this idempotency key is already being processed. Retry to retrieve the receipt.',
+                'meta' => [
+                    'request_id' => $_SERVER['HTTP_X_REQUEST_ID'] ?? bin2hex(random_bytes(16)),
+                    'reason' => 'duplicate_request',
+                ],
+            ]);
+        }
+        if ($paymentBreaker instanceof CircuitBreaker && !($e instanceof CircuitBreakerOpenException)) {
+            // Strict payment policy: record failure and never report success.
+            $paymentBreaker->record_failure();
+        }
+        error_log('Rent POST failed: ' . get_class($e) . ': ' . $e->getMessage());
+        if ($paymentBreaker instanceof CircuitBreaker) {
+            security_json_response(503, [
+                'success' => false,
+                'message' => 'Payment could not be processed. No payment was recorded. Please retry shortly.',
+                'meta' => [
+                    'request_id' => $_SERVER['HTTP_X_REQUEST_ID'] ?? bin2hex(random_bytes(16)),
+                    'service' => 'payment',
+                    'reason' => 'processing_failed',
+                ],
+            ]);
+        }
+        security_json_response(500, ['success' => false, 'message' => 'Request could not be completed.']);
+    }
 }
 
 security_json_response(405, ['message' => 'Method not allowed.']);

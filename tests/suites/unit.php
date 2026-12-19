@@ -8,7 +8,9 @@
 declare(strict_types=1);
 
 require_once QA_ROOT . '/vendor/autoload.php';
+require_once QA_ROOT . '/config/db.php';
 require_once QA_ROOT . '/config/security.php';
+require_once QA_ROOT . '/config/audit.php';
 require_once QA_ROOT . '/config/mfa.php';
 
 use Firebase\JWT\JWT;
@@ -16,8 +18,6 @@ use Firebase\JWT\Key;
 
 function run_unit(Reporter $reporter): void
 {
-    $conn = qa_pdo();
-
     $reporter->section('Unit — input hygiene');
 
     $reporter->test('security_clean_text strips tags, control characters and markup', function (): void {
@@ -61,7 +61,7 @@ function run_unit(Reporter $reporter): void
         Assert::same('a__b.pdf', security_sanitize_filename("a\r\nb.pdf"));
         Assert::same('download', security_sanitize_filename('...'));
         Assert::same('invoice_2026', security_sanitize_filename('invoice 2026'));
-        Assert::ok(strlen(security_sanitize_filename(str_repeat('a', 200))) <= 80);
+        Assert::ok(strlen(security_sanitize_filename(str_repeat('a', 200))) <= 80, 'sanitized filename must be length-bounded');
     });
 
     $reporter->section('Unit — password policy');
@@ -138,49 +138,54 @@ function run_unit(Reporter $reporter): void
 
     $reporter->section('Unit — rate limiting and revocation (live DB)');
 
-    $reporter->test('rate limiter locks, reports retry-after and clears', function () use ($conn): void {
+    $reporter->test('rate limiter locks, reports retry-after and clears', function (): void {
         qa_reset_rate_limits();
         $bucket = 'qa_unit_' . bin2hex(random_bytes(4));
         $identifier = 'qa-user@example.test|203.0.113.10';
 
-        Assert::same(0, security_rate_limit_retry($conn, $bucket, $identifier));
-        Assert::same(0, security_rate_limit_hit($conn, $bucket, $identifier, 3, 900, 30));
-        Assert::same(0, security_rate_limit_hit($conn, $bucket, $identifier, 3, 900, 30));
-        $lock = security_rate_limit_hit($conn, $bucket, $identifier, 3, 900, 30);
+        Assert::same(0, security_rate_limit_retry($bucket, $identifier));
+        Assert::same(0, security_rate_limit_hit($bucket, $identifier, 3, 900, 30));
+        Assert::same(0, security_rate_limit_hit($bucket, $identifier, 3, 900, 30));
+        $lock = security_rate_limit_hit($bucket, $identifier, 3, 900, 30);
         Assert::same(30, $lock);
-        Assert::ok(security_rate_limit_retry($conn, $bucket, $identifier) > 0);
+        Assert::ok(security_rate_limit_retry($bucket, $identifier) > 0, 'rate limit must report lock expiry');
 
-        $stored = qa_value('SELECT COUNT(*) FROM rate_limits WHERE bucket = ? AND identifier = ?', [
-            $bucket,
-            hash('sha256', $identifier),
+        $stored = qa_count('rate_limits', [
+            'bucket' => $bucket,
+            'identifier' => hash('sha256', $identifier),
         ]);
-        Assert::same(1, (int) $stored, 'identifier must be stored hashed');
-        Assert::false(
-            (bool) qa_value('SELECT COUNT(*) FROM rate_limits WHERE identifier = ?', [$identifier]),
+        Assert::same(1, $stored, 'identifier must be stored hashed');
+        Assert::same(
+            0,
+            qa_count('rate_limits', ['identifier' => $identifier]),
             'raw identifier must never be stored'
         );
 
-        security_rate_limit_clear($conn, $bucket, $identifier);
-        Assert::same(0, security_rate_limit_retry($conn, $bucket, $identifier));
+        security_rate_limit_clear($bucket, $identifier);
+        Assert::same(0, security_rate_limit_retry($bucket, $identifier));
     });
 
-    $reporter->test('revoked-token denylist honours expiry and unknown tokens', function () use ($conn): void {
+    $reporter->test('revoked-token denylist honours expiry and unknown tokens', function (): void {
         $jti = bin2hex(random_bytes(16));
-        Assert::true(security_revoke_token($conn, $jti, time() + 300));
-        Assert::true(security_token_is_revoked($conn, $jti));
-        Assert::false(security_token_is_revoked($conn, bin2hex(random_bytes(16))));
-        Assert::true(security_token_is_revoked($conn, ''), 'empty jti must fail closed');
+        Assert::true(security_revoke_token($jti, time() + 300));
+        Assert::true(security_token_is_revoked($jti));
+        Assert::false(security_token_is_revoked(bin2hex(random_bytes(16))));
+        Assert::true(security_token_is_revoked(''), 'empty jti must fail closed');
 
         $expiredJti = bin2hex(random_bytes(16));
-        qa_exec('INSERT INTO revoked_tokens (jti, expires_at) VALUES (?, DATE_SUB(NOW(), INTERVAL 1 MINUTE))', [$expiredJti]);
-        Assert::false(security_token_is_revoked($conn, $expiredJti), 'expired denylist row must not match');
+        qa_insert('revoked_tokens', [
+            'jti' => $expiredJti,
+            'expires_at' => new DateTime('-1 minute'),
+            'revoked_at' => new DateTime('-2 minutes'),
+        ]);
+        Assert::false(security_token_is_revoked($expiredJti), 'expired denylist row must not match');
 
-        qa_exec('DELETE FROM revoked_tokens WHERE jti IN (?, ?)', [$jti, $expiredJti]);
+        qa_delete('revoked_tokens', ['jti' => ['$in' => [$jti, $expiredJti]]]);
     });
 
-    $reporter->test('audit_log writes bounded, structured rows', function () use ($conn): void {
+    $reporter->test('audit_log writes bounded, structured rows', function (): void {
         $action = 'qa.unit.' . bin2hex(random_bytes(4));
-        audit_log($conn, 2, $action, [
+        audit_log(2, $action, [
             'actor_email' => 'landlord.a@qa.local',
             'entity_type' => 'qa',
             'entity_id' => 42,
@@ -188,14 +193,14 @@ function run_unit(Reporter $reporter): void
             'meta' => ['answer' => 42, 'text' => str_repeat('x', 5000)],
         ]);
 
-        $row = qa_query('SELECT * FROM audit_logs WHERE action = ? ORDER BY id DESC LIMIT 1', [$action]);
-        Assert::same(1, count($row));
-        Assert::same(2, (int) $row[0]['actor_user_id']);
-        Assert::same('landlord.a@qa.local', $row[0]['actor_email']);
-        Assert::same('qa', $row[0]['entity_type']);
-        Assert::same(42, (int) $row[0]['entity_id']);
-        Assert::same('success', $row[0]['outcome']);
-        Assert::ok(strlen((string) $row[0]['meta']) <= 4000, 'audit meta must be bounded');
+        $row = qa_find_one('audit_logs', ['action' => $action], ['sort' => ['_id' => -1]]);
+        Assert::ok($row !== null, 'audit row was not written');
+        Assert::same(2, (int) $row['actor_user_id']);
+        Assert::same('landlord.a@qa.local', $row['actor_email']);
+        Assert::same('qa', $row['entity_type']);
+        Assert::same(42, (int) $row['entity_id']);
+        Assert::same('success', $row['outcome']);
+        Assert::ok(strlen((string) $row['meta']) <= 4000, 'audit meta must be bounded');
     });
 
     $reporter->section('Unit — MFA / TOTP');
@@ -244,7 +249,7 @@ function run_unit(Reporter $reporter): void
         Assert::contains('period=30', $uri);
     });
 
-    $reporter->test('Recovery codes are unique, well formed and single-use', function () use ($conn): void {
+    $reporter->test('Recovery codes are unique, well formed and single-use', function (): void {
         $codes = mfa_generate_recovery_codes(10);
         Assert::same(10, count($codes));
         Assert::same(10, count(array_unique($codes)));
@@ -258,20 +263,20 @@ function run_unit(Reporter $reporter): void
         Assert::same(10, count($decoded));
         Assert::true(password_verify(mfa_normalize_recovery_code($codes[0]), $decoded[0]));
 
-        qa_exec('UPDATE users SET mfa_recovery_codes = ? WHERE id = 14', [$hashes]);
-        Assert::true(mfa_consume_recovery_code($conn, 14, $codes[0]));
-        Assert::false(mfa_consume_recovery_code($conn, 14, $codes[0]), 'recovery code must be single-use');
-        Assert::true(mfa_consume_recovery_code($conn, 14, $codes[1]));
-        qa_exec('UPDATE users SET mfa_recovery_codes = NULL WHERE id = 14');
+        qa_update('users', ['legacy_id' => 14], ['mfa_recovery_codes' => $hashes]);
+        Assert::true(mfa_consume_recovery_code(14, $codes[0]));
+        Assert::false(mfa_consume_recovery_code(14, $codes[0]), 'recovery code must be single-use');
+        Assert::true(mfa_consume_recovery_code(14, $codes[1]));
+        qa_update('users', ['legacy_id' => 14], ['mfa_recovery_codes' => null]);
     });
 
-    $reporter->test('TOTP steps are consumed atomically and replay is refused', function () use ($conn): void {
-        qa_exec('UPDATE users SET mfa_last_step = NULL WHERE id = 14');
-        Assert::true(mfa_consume_totp_step($conn, 14, 200));
-        Assert::false(mfa_consume_totp_step($conn, 14, 200), 'same step must be rejected');
-        Assert::false(mfa_consume_totp_step($conn, 14, 199), 'older step must be rejected');
-        Assert::true(mfa_consume_totp_step($conn, 14, 201));
-        qa_exec('UPDATE users SET mfa_last_step = NULL WHERE id = 14');
+    $reporter->test('TOTP steps are consumed atomically and replay is refused', function (): void {
+        qa_update('users', ['legacy_id' => 14], ['mfa_last_step' => null]);
+        Assert::true(mfa_consume_totp_step(14, 200));
+        Assert::false(mfa_consume_totp_step(14, 200), 'same step must be rejected');
+        Assert::false(mfa_consume_totp_step(14, 199), 'older step must be rejected');
+        Assert::true(mfa_consume_totp_step(14, 201));
+        qa_update('users', ['legacy_id' => 14], ['mfa_last_step' => null]);
     });
 
     $reporter->section('Unit — JWT');

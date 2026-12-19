@@ -13,9 +13,11 @@
     # Application internals are include-only; never serve them over HTTP.
     RewriteRule ^(config|middleware|migrations|vendor|deploy|phpMyAdmin)(/|$) - [F,L]
 
+    # Route API requests through the gateway for centralized processing
+    # (request ID, standardized responses, enhanced routing)
     RewriteCond %{REQUEST_FILENAME} !-f
     RewriteCond %{REQUEST_FILENAME} !-d
-    RewriteRule ^api/(.*)$ api/$1 [L]
+    RewriteRule ^api/(.*)$ api/index.php [L,QSA]
 </IfModule>
 
 <IfModule mod_headers.c>

@@ -18,6 +18,12 @@ if ($method === 'GET') {
     $propertiesCollection = getCollection('properties');
     $tokensCollection = getCollection('onboarding_tokens');
 
+    // Pagination
+    $page = filter_var($_GET['page'] ?? 1, FILTER_VALIDATE_INT) ?: 1;
+    $limit = filter_var($_GET['limit'] ?? 20, FILTER_VALIDATE_INT) ?: 20;
+    $limit = min($limit, 100); // max page size
+    $skip = ($page - 1) * $limit;
+
     $includeArchived = isset($_GET['include_archived']) && (string) $_GET['include_archived'] === '1';
 
     $filter = [];
@@ -25,7 +31,7 @@ if ($method === 'GET') {
         $filter['archived_at'] = null;
     }
 
-    $unitsCursor = $unitsCollection->find($filter, ['sort' => ['_id' => -1]]);
+    $unitsCursor = $unitsCollection->find($filter, ['sort' => ['_id' => -1], 'skip' => $skip, 'limit' => $limit]);
 
     $units = [];
     foreach ($unitsCursor as $unitDoc) {
@@ -68,7 +74,15 @@ if ($method === 'GET') {
         $units[] = $unit;
     }
 
-    json_out($units);
+    // Count total for pagination metadata
+    $total = $unitsCollection->countDocuments($filter);
+
+    json_out([
+        'page' => $page,
+        'limit' => $limit,
+        'total' => $total,
+        'units' => $units,
+    ]);
     exit();
 }
 

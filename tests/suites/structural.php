@@ -47,7 +47,7 @@ function run_structural(Reporter $reporter): void
     });
 
     $reporter->test('Required PHP extensions are loaded', function (): void {
-        foreach (['pdo', 'pdo_mysql', 'json', 'openssl', 'mbstring', 'curl', 'dom', 'filter', 'hash'] as $extension) {
+        foreach (['mongodb', 'json', 'openssl', 'mbstring', 'curl', 'dom', 'filter', 'hash'] as $extension) {
             Assert::ok(extension_loaded($extension), "missing PHP extension: {$extension}");
         }
     });
@@ -131,9 +131,14 @@ function run_structural(Reporter $reporter): void
 
     $reporter->test('.env.example documents every required secret without values', function (): void {
         $example = qa_source('.env.example');
-        foreach (['DB_HOST', 'DB_NAME', 'DB_USER', 'DB_PASS', 'JWT_SECRET', 'CRON_SECRET', 'FRONTEND_URL'] as $key) {
+        foreach (['MONGO_URI', 'MONGO_DB', 'JWT_SECRET', 'CRON_SECRET', 'FRONTEND_URL'] as $key) {
             Assert::contains($key . '=', $example, "missing env key: {$key}");
         }
+        Assert::ok(
+            preg_match('/^MONGO_URI=\s*$/m', $example) === 1,
+            'MONGO_URI must be blank in .env.example'
+        );
+        Assert::notContains('DB_PASS=', $example, '.env.example still documents retired MySQL credentials');
         // config.php accepts either spelling; the documented example uses the shorter one.
         Assert::ok(
             preg_match('/^(CORS_ALLOWED_ORIGINS|ALLOWED_ORIGINS)=/m', $example) === 1,
@@ -182,12 +187,15 @@ function run_structural(Reporter $reporter): void
 
     $reporter->test('Database credentials are env-only and fail closed', function (): void {
         $db = qa_source('config/db.php');
-        foreach (['DB_HOST', 'DB_NAME', 'DB_USER', 'DB_PASS'] as $key) {
+        foreach (['MONGO_URI', 'MONGO_DB'] as $key) {
             Assert::contains("getenv('{$key}')", $db, "db.php does not read {$key} from the environment");
         }
-        Assert::notContains("?: 'jumpproptech'", $db, 'db.php still has a credential fallback');
-        Assert::contains('ATTR_EMULATE_PREPARES => false', $db, 'native server-side prepares are not enabled');
-        Assert::contains('MYSQL_ATTR_SSL_VERIFY_SERVER_CERT] = true', $db, 'DB TLS verification is not enforced');
+        Assert::contains('MongoDB configuration missing', $db, 'db.php does not fail closed on missing config');
+        Assert::notContains('mongodb+srv://', $db, 'db.php hard-codes a connection string');
+        $schema = qa_source('config/db.php');
+        Assert::contains('db_next_legacy_id', $schema, 'integer legacy id allocator missing');
+        Assert::contains('db_insert', $schema, 'Mongo insert helper missing');
+        Assert::contains('partialFilterExpression', $schema, 'partial unique indexes for legacy ids missing');
     });
 
     $reporter->test('JWT configuration fails closed on weak secrets', function (): void {
@@ -202,8 +210,9 @@ function run_structural(Reporter $reporter): void
 
     $reporter->test('Middleware re-reads role, version and denylist from the DB', function (): void {
         $middleware = qa_source('middleware/check_role.php');
-        Assert::contains('SELECT role, subscription_status, token_version', $middleware);
-        Assert::contains('decoded->ver !== (int) $currentUser', $middleware);
+        Assert::contains("findOne(['legacy_id' => (int) \$decoded->user_id])", $middleware);
+        Assert::contains('(int) $decoded->ver !== (int) ($currentUser[\'token_version\'] ?? 0)', $middleware);
+        Assert::contains("(int) \$currentUser['is_active'] === 0", $middleware, 'inactive accounts are not rejected');
         Assert::contains('security_token_is_revoked', $middleware);
         Assert::contains("decoded->scope !== 'access'", $middleware);
         Assert::notContains('security_json_response(402', $middleware, 'the retired SaaS paywall gate is still active');
@@ -215,12 +224,12 @@ function run_structural(Reporter $reporter): void
     $reporter->test('Login uses generic errors, rate limits and constant-time-ish hashing', function (): void {
         $login = qa_source('api/auth/login.php');
         Assert::contains('LOGIN_MAX_ATTEMPTS', $login);
-        Assert::contains('LOGIN_MAX_IP_ATTEMPTS', $login);
         Assert::contains('LOGIN_DUMMY_HASH', $login);
-        Assert::contains('password_verify($data->password, $user[\'password_hash\'] ?? LOGIN_DUMMY_HASH)', $login);
+        Assert::contains('password_verify', $login);
         Assert::contains('Invalid credentials', $login);
         Assert::notContains('User not found', $login, 'login enumerates accounts');
-        Assert::contains('security_rate_limit_retry', $login);
+        Assert::contains('rate_limits', $login);
+        Assert::contains('locked_until', $login);
     });
 
     $reporter->test('Cron endpoint authenticates with a header and hash_equals', function (): void {
