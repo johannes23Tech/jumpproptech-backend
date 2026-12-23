@@ -212,6 +212,10 @@ function db_create_indexes(): array
             [['token' => 1], [], 'password_resets_token'],
             [['email' => 1], [], 'password_resets_email'],
         ],
+        'email_otps' => [
+            [['email' => 1], ['unique' => false], 'email_otps_email'],
+            [['expires_at' => 1], [], 'email_otps_expires_at'],
+        ],
         'user_sessions' => [
             [['jti_hash' => 1], ['unique' => true], 'user_sessions_jti_unique'],
             [['user_id' => 1], [], 'user_sessions_user_id'],

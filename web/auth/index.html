@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#171717">
+  <title>Jump PropTech — Sign in</title>
+  <link rel="stylesheet" href="style.css">
+  <!--
+    Configure the API base URL if your frontend and backend are on different
+    origins. Leave empty to auto-detect (same origin, or a proptech sub-folder
+    such as a XAMPP install).
+    Example: <script src="app.js" data-api-base="https://api.jumpproptech.com/api"></script>
+  -->
+  <script src="app.js" data-api-base="" defer></script>
+</head>
+<body>
+  <div class="app" aria-live="polite">
+
+    <!-- =================================================================== -->
+    <!-- LOGIN                                                               -->
+    <!-- =================================================================== -->
+    <section id="screen-login" class="screen active">
+      <div class="auth-wrap">
+        <div class="auth-card">
+          <div class="auth-header">
+            <div class="brand">
+              <div class="brand-mark">J</div>
+              <div class="brand-name">JUMP<span>PROPTECH</span></div>
+              <div class="brand-tagline">Property Management, Elevated.</div>
+            </div>
+            <h1 class="auth-title">Welcome back</h1>
+            <p class="auth-subtitle">Sign in to your account to continue.</p>
+          </div>
+
+          <form id="form-login" novalidate>
+            <div class="field">
+              <label class="field-label" for="login-email">Email address</label>
+              <input type="email" id="login-email" name="email" autocomplete="email" required placeholder="you@example.com">
+            </div>
+
+            <div class="field field-password">
+              <label class="field-label" for="login-password">Password</label>
+              <input type="password" id="login-password" name="password" autocomplete="current-password" required placeholder="••••••••">
+              <button type="button" class="field-toggle" id="toggle-login-password" aria-label="Show password" aria-pressed="false">Show</button>
+            </div>
+
+            <div class="field field-remember">
+              <input type="checkbox" id="login-remember" name="remember">
+              <label class="field-checkbox" for="login-remember">Remember me</label>
+            </div>
+
+            <p class="forgot-row"><a class="link" href="#" id="link-forgot">Forgot password?</a></p>
+
+            <button type="submit" class="btn btn-primary" id="btn-login">Sign in</button>
+
+            <p class="divider"><span>Or continue with</span></p>
+
+            <div class="social-row">
+              <button type="button" class="btn btn-social" id="btn-google" disabled title="Google sign-in not configured">
+                <span class="social-icon">G</span> Google
+              </button>
+              <button type="button" class="btn btn-social" id="btn-apple" disabled title="Apple sign-in not configured">
+                <span class="social-icon">A</span> Apple
+              </button>
+            </div>
+
+            <p class="cta-row">Don't have an account? <a class="link link-strong" href="#" id="link-to-signup">Create account</a></p>
+          </form>
+
+          <div class="toast" id="toast-login" role="alert" aria-live="assertive"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SIGN UP                                                             -->
+    <!-- =================================================================== -->
+    <section id="screen-signup" class="screen">
+      <div class="auth-wrap">
+        <div class="auth-card">
+          <div class="auth-header">
+            <div class="brand">
+              <div class="brand-mark">J</div>
+              <div class="brand-name">JUMP<span>PROPTECH</span></div>
+              <div class="brand-tagline">Property Management, Elevated.</div>
+            </div>
+            <h1 class="auth-title">Create your account</h1>
+            <p class="auth-subtitle">Join JUMP PROPTECH and manage your property with confidence.</p>
+          </div>
+
+          <form id="form-signup" novalidate>
+            <div class="field">
+              <label class="field-label" for="signup-fullname">Full name</label>
+              <input type="text" id="signup-fullname" name="full_name" autocomplete="name" required placeholder="Jane Doe">
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="signup-email">Email address</label>
+              <input type="email" id="signup-email" name="email" autocomplete="email" required placeholder="you@example.com">
+            </div>
+
+            <div class="field field-phone">
+              <label class="field-label" for="signup-phone">South African phone number</label>
+              <span class="phone-prefix">+27</span>
+              <input type="tel" id="signup-phone" name="phone_number" autocomplete="tel" required placeholder="82 123 4567" inputmode="numeric">
+            </div>
+
+            <div class="field field-password">
+              <label class="field-label" for="signup-password">Password</label>
+              <input type="password" id="signup-password" name="password" autocomplete="new-password" required placeholder="••••••••">
+              <button type="button" class="field-toggle" id="toggle-signup-password" aria-label="Show password" aria-pressed="false">Show</button>
+            </div>
+
+            <div class="field field-password">
+              <label class="field-label" for="signup-confirm">Confirm password</label>
+              <input type="password" id="signup-confirm" name="confirm_password" autocomplete="new-password" required placeholder="••••••••">
+            </div>
+
+            <div class="field field-terms">
+              <input type="checkbox" id="signup-terms" name="terms" required>
+              <label class="field-checkbox" for="signup-terms">
+                I agree to the <a class="link" href="#" target="_blank" rel="noopener">Terms of Service</a> and
+                <a class="link" href="#" target="_blank" rel="noopener">Privacy Policy</a>.
+              </label>
+            </div>
+
+            <button type="submit" class="btn btn-primary" id="btn-signup">Create account</button>
+
+            <p class="cta-row">Already have an account? <a class="link link-strong" href="#" id="link-to-login">Sign in</a></p>
+          </form>
+
+          <div class="toast" id="toast-signup" role="alert" aria-live="assertive"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- FORGOT PASSWORD                                                     -->
+    <!-- =================================================================== -->
+    <section id="screen-forgot" class="screen">
+      <div class="auth-wrap">
+        <div class="auth-card">
+          <div class="auth-header">
+            <div class="brand">
+              <div class="brand-mark">J</div>
+              <div class="brand-name">JUMP<span>PROPTECH</span></div>
+              <div class="brand-tagline">Property Management, Elevated.</div>
+            </div>
+            <h1 class="auth-title">Forgot password?</h1>
+            <p class="auth-subtitle">Enter your email address and we will send you a secure password reset link.</p>
+          </div>
+
+          <form id="form-forgot" novalidate>
+            <div class="field">
+              <label class="field-label" for="forgot-email">Email address</label>
+              <input type="email" id="forgot-email" name="email" autocomplete="email" required placeholder="you@example.com">
+            </div>
+
+            <button type="submit" class="btn btn-primary" id="btn-forgot">Send reset link</button>
+
+            <p class="cta-row">Remember your password? <a class="link link-strong" href="#" id="link-to-login-from-forgot">Sign in</a></p>
+          </form>
+
+          <div class="toast" id="toast-forgot" role="alert" aria-live="assertive"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- OTP VERIFICATION                                                    -->
+    <!-- =================================================================== -->
+    <section id="screen-otp" class="screen">
+      <div class="auth-wrap">
+        <div class="auth-card">
+          <div class="auth-header">
+            <div class="brand">
+              <div class="brand-mark">J</div>
+              <div class="brand-name">JUMP<span>PROPTECH</span></div>
+              <div class="brand-tagline">Property Management, Elevated.</div>
+            </div>
+            <h1 class="auth-title" id="otp-title">Verify your email</h1>
+            <p class="auth-subtitle" id="otp-subtitle">A 6-digit code has been sent to <strong id="otp-email-display"></strong>. Enter it below.</p>
+          </div>
+
+          <form id="form-otp" novalidate>
+            <input type="hidden" id="otp-email" name="email">
+
+            <div class="otp-wrap">
+              <input type="text" class="otp-digit" id="otp-1" maxlength="1" inputmode="numeric" pattern="[0-9]" autocomplete="one-time-code" required>
+              <input type="text" class="otp-digit" id="otp-2" maxlength="1" inputmode="numeric" pattern="[0-9]" autocomplete="one-time-code" required>
+              <input type="text" class="otp-digit" id="otp-3" maxlength="1" inputmode="numeric" pattern="[0-9]" autocomplete="one-time-code" required>
+              <input type="text" class="otp-digit" id="otp-4" maxlength="1" inputmode="numeric" pattern="[0-9]" autocomplete="one-time-code" required>
+              <input type="text" class="otp-digit" id="otp-5" maxlength="1" inputmode="numeric" pattern="[0-9]" autocomplete="one-time-code" required>
+              <input type="text" class="otp-digit" id="otp-6" maxlength="1" inputmode="numeric" pattern="[0-9]" autocomplete="one-time-code" required>
+            </div>
+
+            <p class="otp-timer" id="otp-timer">Code expires in <span id="otp-countdown">10:00</span></p>
+
+            <button type="submit" class="btn btn-primary" id="btn-otp-verify">Verify account</button>
+
+            <div class="otp-actions">
+              <button type="button" class="btn btn-text" id="btn-resend-otp" disabled>Resend code</button>
+              <span class="otp-separator">·</span>
+              <a class="link link-small" href="#" id="link-change-email">Change email address</a>
+            </div>
+
+            <p class="cta-row mt-sm">Already verified? <a class="link link-strong" href="#" id="link-to-login-from-otp">Sign in</a></p>
+          </form>
+
+          <div class="toast" id="toast-otp" role="alert" aria-live="assertive"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- RESET PASSWORD (opened via email reset link)                        -->
+    <!-- =================================================================== -->
+    <section id="screen-reset" class="screen">
+      <div class="auth-wrap">
+        <div class="auth-card">
+          <div class="auth-header">
+            <div class="brand">
+              <div class="brand-mark">J</div>
+              <div class="brand-name">JUMP<span>PROPTECH</span></div>
+              <div class="brand-tagline">Property Management, Elevated.</div>
+            </div>
+            <h1 class="auth-title">Reset your password</h1>
+            <p class="auth-subtitle">Enter your new password below.</p>
+          </div>
+
+          <form id="form-reset" novalidate>
+            <input type="hidden" id="reset-token" name="token">
+
+            <div class="field field-password">
+              <label class="field-label" for="reset-password">New password</label>
+              <input type="password" id="reset-password" name="password" autocomplete="new-password" required placeholder="••••••••">
+              <button type="button" class="field-toggle" id="toggle-reset-password" aria-label="Show password" aria-pressed="false">Show</button>
+            </div>
+
+            <div class="field field-password">
+              <label class="field-label" for="reset-confirm">Confirm new password</label>
+              <input type="password" id="reset-confirm" name="confirm_password" autocomplete="new-password" required placeholder="••••••••">
+            </div>
+
+            <p class="password-hint">8–12 characters, with uppercase, lowercase, a number and a symbol.</p>
+
+            <button type="submit" class="btn btn-primary" id="btn-reset">Reset password</button>
+
+            <p class="cta-row">Remember your password? <a class="link link-strong" href="#" id="link-to-login-from-reset">Sign in</a></p>
+          </form>
+
+          <div class="toast" id="toast-reset" role="alert" aria-live="assertive"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- LOGGED-IN STATE                                                       -->
+    <!-- =================================================================== -->
+    <section id="screen-loggedin" class="screen">
+      <div class="auth-wrap">
+        <div class="auth-card loggedin-card">
+          <div class="brand">
+            <div class="brand-mark">J</div>
+            <div class="brand-name">JUMP<span>PROPTECH</span></div>
+            <div class="brand-tagline">Property Management, Elevated.</div>
+          </div>
+          <div class="loggedin-body">
+            <h2 class="auth-title">You're signed in</h2>
+            <p class="auth-subtitle" id="loggedin-user"></p>
+            <p class="auth-subtitle muted" id="loggedin-role"></p>
+            <button type="button" class="btn btn-primary" id="btn-logout">Sign out</button>
+            <p class="cta-row mt-lg">This is the authentication boundary. The property management dashboard and other modules live beyond this screen.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </div>
+</body>
+</html>
