@@ -181,37 +181,8 @@ CREATE TABLE IF NOT EXISTS lease_contract_versions (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ---------------------------------------------------------------------------
--- Seed templates (idempotent). No legal wording is authored by the platform.
+-- Seed template: approved management-supplied renewal wording only.
 -- ---------------------------------------------------------------------------
-
--- NEW LEASE: deliberately NOT approved and contains no clauses. Management
--- must replace this outline with reviewed wording before it can be issued.
-INSERT INTO lease_contract_templates
-    (name, template_type, content, approval_status, is_default, created_by, created_at, updated_at)
-SELECT 'New Lease - DRAFT structural outline (pending legal approval)',
-       'new_lease',
-       'DRAFT — PENDING LEGAL APPROVAL — DO NOT ISSUE\n\n'
-       'NEW LEASE - STRUCTURAL OUTLINE ONLY\n\n'
-       'This template is a placeholder. The platform has not authored any legal wording or clauses.\n'
-       'Management must supply the approved lease wording and a qualified South African legal\n'
-       'professional must review it before this template may be approved or issued.\n\n'
-       'Outline (headings only - no clauses):\n'
-       '1. Parties\n'
-       '2. Property and unit\n'
-       '3. Lease period\n'
-       '4. Rental and payment terms\n'
-       '5. Deposit\n'
-       '6. Utilities and occupancy\n'
-       '7. Maintenance\n'
-       '8. House rules\n'
-       '9. Notice / termination\n'
-       '10. Signatures\n',
-       'pending', 1, NULL, NOW(), NOW()
-FROM DUAL
-WHERE NOT EXISTS (
-    SELECT 1 FROM lease_contract_templates
-    WHERE name = 'New Lease - DRAFT structural outline (pending legal approval)'
-);
 
 -- RENEWAL: user-supplied wording, reproduced verbatim. Do not change it.
 INSERT INTO lease_contract_templates
