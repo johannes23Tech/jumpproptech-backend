@@ -55,37 +55,28 @@ if ($method === 'GET') {
     // -----------------------------------------------------------------------
     if ($view === 'stats') {
         try {
-            $pipeline = [
-                ['$group' => [
-                    '_id' => null,
-                    'total' => ['$sum' => 1],
-                    'draft' => ['$sum' => ['$cond' => ['$eq' => ['$status', 'draft'], 1, 0]]],
-                    'ready_for_review' => ['$sum' => ['$cond' => ['$eq' => ['$status', 'ready_for_review'], 1, 0]]],
-                    'issued' => ['$sum' => ['$cond' => ['$eq' => ['$status', 'issued'], 1, 0]]],
-                    'awaiting_signature' => ['$sum' => ['$cond' => ['$eq' => ['$status', 'awaiting_signature'], 1, 0]]],
-                    'partially_signed' => ['$sum' => ['$cond' => ['$eq' => ['$status', 'partially_signed'], 1, 0]]],
-                    'fully_signed' => ['$sum' => ['$cond' => ['$eq' => ['$status', 'fully_signed'], 1, 0]]],
-                    'active' => ['$sum' => ['$cond' => ['$eq' => ['$status', 'active'], 1, 0]]],
-                    'expired' => ['$sum' => ['$cond' => ['$eq' => ['$status', 'expired'], 1, 0]]],
-                    'terminated' => ['$sum' => ['$cond' => ['$eq' => ['$status', 'terminated'], 1, 0]]],
-                    'cancelled' => ['$sum' => ['$cond' => ['$eq' => ['$status', 'cancelled'], 1, 0]]],
-                ]],
+            $statuses = [
+                'draft', 'ready_for_review', 'issued', 'awaiting_signature',
+                'partially_signed', 'fully_signed', 'active', 'expired',
+                'terminated', 'cancelled',
             ];
-            $result = $contractsCol->aggregate($pipeline)->current() ?: [];
             $stats = [
-                'total' => (int) ($result['total'] ?? 0),
-                'draft' => (int) ($result['draft'] ?? 0),
-                'ready_for_review' => (int) ($result['ready_for_review'] ?? 0),
-                'issued' => (int) ($result['issued'] ?? 0),
-                'awaiting_signature' => (int) ($result['awaiting_signature'] ?? 0),
-                'partially_signed' => (int) ($result['partially_signed'] ?? 0),
-                'fully_signed' => (int) ($result['fully_signed'] ?? 0),
-                'active' => (int) ($result['active'] ?? 0),
+                'total' => (int) $contractsCol->countDocuments([]),
+                'draft' => 0,
+                'ready_for_review' => 0,
+                'issued' => 0,
+                'awaiting_signature' => 0,
+                'partially_signed' => 0,
+                'fully_signed' => 0,
+                'active' => 0,
                 'expiring_soon' => 0,
-                'expired' => (int) ($result['expired'] ?? 0),
-                'terminated' => (int) ($result['terminated'] ?? 0),
-                'cancelled' => (int) ($result['cancelled'] ?? 0),
+                'expired' => 0,
+                'terminated' => 0,
+                'cancelled' => 0,
             ];
+            foreach ($statuses as $statusName) {
+                $stats[$statusName] = (int) $contractsCol->countDocuments(['status' => $statusName]);
+            }
 
             // Count expiring soon (active leases ending within 30 days)
             $now = new DateTime();

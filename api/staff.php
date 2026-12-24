@@ -76,6 +76,19 @@ if ($method === 'GET') {
         ];
     }
 
+    if (isset($_GET['id'])) {
+        $requestedId = filter_var($_GET['id'], FILTER_VALIDATE_INT);
+        if ($requestedId === false || $requestedId < 1) {
+            security_json_response(400, ['message' => 'Invalid staff id.']);
+        }
+        foreach ($staff as $member) {
+            if ((int) $member['id'] === (int) $requestedId) {
+                security_json_response(200, ['staff' => $member]);
+            }
+        }
+        security_json_response(404, ['message' => 'Staff account not found.']);
+    }
+
     json_out($staff);
     exit();
 }
