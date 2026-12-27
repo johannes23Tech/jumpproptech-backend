@@ -94,7 +94,7 @@ $otpsCol = getCollection('email_otps');
 
 // Invalidate any previous unverified codes for this email.
 $otpsCol->deleteMany(['email' => $email, 'used' => false]);
-$otpsCol->insertOne([
+$insertResult = $otpsCol->insertOne([
     'email' => $email,
     'code_hash' => $codeHash,
     'expires_at' => $expiresAt,
@@ -102,6 +102,7 @@ $otpsCol->insertOne([
     'attempts' => 0,
     'created_at' => $now,
 ]);
+$otpId = $insertResult->getInsertedId();
 
 // Record rate-limit attempts (per IP and per email).
 security_rate_limit_hit('email_otp_ip', $ip, EMAIL_OTP_MAX_PER_HOUR, 3600, EMAIL_OTP_LOCK_SECONDS);
@@ -139,14 +140,27 @@ HTML;
 
 $emailSent = sendEmail($email, $subject, $body);
 
+// If delivery failed, discard the code so we never leave an unusable hash
+// lying around, and tell the client so they can retry.
+if (!$emailSent) {
+    $otpsCol->deleteOne(['_id' => $otpId]);
+}
+
 audit_log((int) ($user['legacy_id'] ?? 0), 'auth.email_otp.requested', [
     'entity_type' => 'user',
     'entity_id' => (int) ($user['legacy_id'] ?? 0),
-    'outcome' => 'success',
+    'outcome' => $emailSent ? 'success' : 'failure',
     'meta' => ['email_sent' => $emailSent],
 ]);
 
+if (!$emailSent) {
+    security_json_response(502, [
+        'message' => 'Could not send the verification code right now. Please try again shortly.',
+        'email_sent' => false,
+    ]);
+}
+
 security_json_response(200, [
     'message' => 'Verification code sent. Please check your email.',
-    'email_sent' => $emailSent,
+    'email_sent' => true,
 ]);
